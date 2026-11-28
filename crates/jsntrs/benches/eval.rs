@@ -9,7 +9,7 @@ use compact_str::CompactString;
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use jsntrs::Environment;
 use jsntrs::Expression;
-use jsntrs::Value;
+use jsntrs::{StreamEvaluator, Value};
 
 /// Fixture directory, anchored at compile time so the benches work no matter
 /// the current directory (workspace root, crate dir, or a direct binary run).
@@ -216,5 +216,72 @@ fn bench_keys(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_eval, bench_end_to_end, bench_keys);
+/// Compare equivalent evaluation routes on the same tracked input.
+fn bench_evaluation_plans(c: &mut Criterion) {
+    let Some(doc) = load("data_1k.json") else {
+        return;
+    };
+    let bytes = doc.as_bytes();
+    let input = Value::from_json_bytes(bytes).unwrap();
+    let mut group = c.benchmark_group("evaluation_plans");
+
+    let comparison = Expression::compile("Account.Name = 'Firefly'").unwrap();
+    let compare_tree = || {
+        comparison
+            .evaluate_value(&Value::from_json_bytes(bytes).unwrap())
+            .unwrap()
+    };
+    let compare_tape = || comparison.evaluate_bytes(bytes).unwrap();
+    assert_eq!(compare_tape(), compare_tree());
+    group.bench_function("comparison/value", |b| b.iter(compare_tree));
+    group.bench_function("comparison/tape", |b| b.iter(compare_tape));
+
+    let mut stream = StreamEvaluator::new(Vec::new());
+    let slots = [
+        "Account.Name",
+        "Account.Order.OrderID",
+        "Account.Order.Product.SKU",
+        "Account.Order.Product.Quantity",
+    ]
+    .map(|source| stream.compile(source).unwrap());
+    let batch_tree = || {
+        stream
+            .eval_many(&Value::from_json_bytes(bytes).unwrap(), &slots)
+            .unwrap()
+    };
+    let batch_tape = || stream.eval_many_bytes(bytes, &slots).unwrap();
+    assert_eq!(batch_tape(), batch_tree());
+    group.bench_function("batch/value", |b| b.iter(batch_tree));
+    group.bench_function("batch/tape", |b| b.iter(batch_tape));
+
+    let skus = (0..32)
+        .map(|i| format!("'SKU-0000-{i:04}'"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let membership =
+        Expression::compile(&format!("Account.Order.Product[SKU in [{skus}]].SKU")).unwrap();
+    let lookup = || membership.evaluate_value(&input).unwrap();
+    let prepared = lookup();
+    jsntrs::fast_path_testing::set_fast_paths_disabled(true);
+    let general = lookup();
+    jsntrs::fast_path_testing::set_fast_paths_disabled(false);
+    assert!(prepared.is_array());
+    assert_eq!(prepared, general);
+    for (name, disabled) in [("membership/general", true), ("membership/prepared", false)] {
+        group.bench_function(name, |b| {
+            jsntrs::fast_path_testing::set_fast_paths_disabled(disabled);
+            b.iter(lookup);
+            jsntrs::fast_path_testing::set_fast_paths_disabled(false);
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    bench_eval,
+    bench_end_to_end,
+    bench_keys,
+    bench_evaluation_plans
+);
 criterion_main!(benches);

@@ -1043,7 +1043,7 @@ fn tape_path_step<'t, 'i>(segment: &str, tv: tape::Value<'t, 'i>) -> TapeStep<'t
 /// Auto-map a segment over tape nodes (tape mirror of `eval_name`'s array
 /// arm): recurse into nested arrays, flatten one level of array-valued
 /// results, collapse 0/1/n. A field found but contributing no values
-/// collapses to an empty `Many` (materializes as `[]`), like `path_step`.
+/// collapses to an empty `Many` (materializes as `[]`), like `eval_name`.
 fn tape_step_over<'t, 'i>(segment: &str, nodes: Vec<tape::Value<'t, 'i>>) -> TapeStep<'t, 'i> {
     let mut results: Vec<tape::Value<'t, 'i>> = Vec::new();
     let mut field_found = false;

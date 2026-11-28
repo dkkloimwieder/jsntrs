@@ -42,6 +42,16 @@ Orchestrator requirements (hard, not per-engine): `hyperfine`, `python3`,
 GNU coreutils. `bench/summarize.py bench/results/matrix.csv [--run latest|all|ID]
 --format table|markdown|wide-csv` renders the tidy CSV.
 
+## Native evaluation benchmarks
+
+From the repository root, run `cargo bench -p jsntrs --bench eval -- evaluation_plans`.
+The comparison and batch benchmarks include JSON parsing. The membership
+benchmark evaluates a compiled filter on a pre-parsed document. Each pair
+checks that both routes return the same result before timing them.
+
+On a shared machine, compare repeated runs from the same session and report
+the spread. Host load can change elapsed time between runs.
+
 ## Protocol
 
 Every engine harness speaks the same CLI:
