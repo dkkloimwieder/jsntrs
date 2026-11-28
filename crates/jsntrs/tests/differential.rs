@@ -214,6 +214,18 @@ const NUMBER_LIMITS: &str = r#"{
 /// (expression, data) pairs where a lift **must** fire: every one of these
 /// compares the fast implementation against the general evaluator.
 const CASES: &[(&str, &str)] = &[
+    // A prepared membership set must preserve typed equality and evaluate the LHS in scope.
+    (
+        "items[x in [null, true, 0, -2, 2.5, '3', 'Alpha', 0, 'Alpha']]",
+        HOSTILE,
+    ),
+    ("items[x in [-0.0]]", SIGNED_ZEROS),
+    ("$filter(items, function($v){$v.x in [1, 3]})", CLEAN),
+    ("missing in [null]", CLEAN),
+    ("a in []", NESTED),
+    ("[1] in [1]", CLEAN),
+    ("($f := function($x){$x in ['a', 'b']}; $f('b'))", CLEAN),
+    ("$eval('null in [null]')", CLEAN),
     // ── Pure paths over nested arrays (gnata-dx5.4) ──
     ("a.b", NESTED_ARRAYS),
     ("c.d.e", NESTED_ARRAYS),
@@ -729,6 +741,13 @@ const CASES: &[(&str, &str)] = &[
 /// Neither kind runs two implementations, so they are kept out of `CASES`
 /// rather than passing there vacuously.
 const GENERAL_ONLY_CASES: &[(&str, &str)] = &[
+    // RHS constructors with dynamic, nested, or grouped values keep their evaluation behavior.
+    ("2 in [1, 1 + 1]", CLEAN),
+    ("[1] in [[1]]", CLEAN),
+    ("1 in [1]{'k': $}", CLEAN),
+    ("1 in [1, $error('reachable')]", CLEAN),
+    ("($k := 's'; 's' in [null, $k])", CLEAN),
+    ("false and (1 in [1, $error('unreached')])", CLEAN),
     ("$map(items, function($v){($v.x)})", CLEAN),
     // ── Deferred: aggregates bail on nested arrays, whose per-level
     //    collapse a fold cannot reproduce (gnata-dx5.4) ──
@@ -755,7 +774,6 @@ const GENERAL_ONLY_CASES: &[(&str, &str)] = &[
     ("$filter(items, function($v){$v.x and $v.y})", CLEAN),
     ("$filter(items, function($v){$v.x and $v.y})", HOSTILE),
     ("$filter(items, function($v){$v.x or $v.y})", HOSTILE),
-    ("$filter(items, function($v){$v.x in [1, 3]})", CLEAN),
     ("$map(items, function($v){$v.x ** 2})", NUMS),
     // ── Declined: reversed non-commutative arithmetic (gnata-dx5.2) ──
     ("$filter(items, function($v){10 - $v.x})", NUMS),

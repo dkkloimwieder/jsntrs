@@ -192,16 +192,11 @@ fn extract_param_field(node: NodeId, arena: &AstArena, param: &str) -> Option<St
     }
 }
 
-/// Extract a literal value from a node.
-/// The literal a node denotes, if it is one.
-///
-/// Argument order is `(arena, node)` like every other AST walker in the
-/// crate; this took `(node, arena)` until jsntrs-6d5.2, which is also when
-/// the duplicated node table went away in favour of `fast_path`'s.
+/// Materialize the same scalar that the parser uses for prepared comparisons.
 fn extract_literal(arena: &AstArena, node: NodeId) -> Option<Value> {
-    crate::fast_path::extract_literal(arena, node)
+    crate::parser::literal::extract_literal(arena, node)
         .as_ref()
-        .map(crate::fast_path::literal_to_value)
+        .map(crate::parser::literal::literal_to_value)
 }
 
 /// See through a parenthesised single-expression block, e.g. `($c.x * $c.y)`.

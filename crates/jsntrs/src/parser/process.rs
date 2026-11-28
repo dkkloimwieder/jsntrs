@@ -851,6 +851,14 @@ fn compute_static_flags(arena: &mut AstArena, root: NodeId) {
             _ => {}
         }
 
+        if let Expr::Binary {
+            op: BinaryOp::In,
+            rhs,
+            ..
+        } = expr
+        {
+            arena.prepare_membership(*rhs);
+        }
         arena.set_node_static_flags(id, flags);
     }
 }
@@ -1206,6 +1214,24 @@ mod tests {
     use super::*;
     use crate::expression::Expression;
     use crate::parser::Parser;
+
+    #[test]
+    fn edited_array_drops_its_prepared_membership() {
+        let (mut arena, root) = Parser::parse("a in [1]").unwrap();
+        let root = process_ast(&mut arena, root).unwrap();
+        let Expr::Binary { lhs, rhs, .. } = *arena.get(root) else {
+            panic!("expected membership");
+        };
+        let Expr::Unary { expressions, .. } = arena.get(rhs) else {
+            panic!("expected array");
+        };
+        let item = expressions[0];
+        assert!(arena.literal_membership(rhs).is_some());
+        *arena.get_mut(item) = arena.get(lhs).clone();
+        assert!(arena.literal_membership(rhs).is_none());
+        process_ast(&mut arena, root).unwrap();
+        assert!(arena.literal_membership(rhs).is_none());
+    }
 
     /// Helper: parse and process, return (arena, root).
     fn parse_and_process(src: &str) -> (AstArena, NodeId) {

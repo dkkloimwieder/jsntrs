@@ -153,14 +153,24 @@ pub struct AstArena {
     /// May be shorter than `nodes` for un-processed arenas — missing
     /// entries read as "not computed".
     flags: Vec<u8>,
+    /// Only literal arrays used as the right operand of `in` get an entry.
+    memberships:
+        std::collections::HashMap<NodeId, super::literal::LiteralSet, foldhash::fast::RandomState>,
 }
 
 impl AstArena {
     pub fn new() -> Self {
-        Self {
-            nodes: Vec::new(),
-            flags: Vec::new(),
+        Self::default()
+    }
+
+    pub(super) fn prepare_membership(&mut self, rhs: NodeId) {
+        if let Some(set) = super::literal::LiteralSet::from_array(self, rhs) {
+            self.memberships.insert(rhs, set);
         }
+    }
+
+    pub(crate) fn literal_membership(&self, rhs: NodeId) -> Option<&super::literal::LiteralSet> {
+        self.memberships.get(&rhs)
     }
 
     /// The node's precomputed [`static_flags`] byte, or `None` when flags
@@ -234,6 +244,10 @@ impl AstArena {
     #[inline]
     #[expect(clippy::panic, reason = "documented caller-bug panic (M-PANIC-ON-BUG)")]
     pub fn get_mut(&mut self, id: NodeId) -> &mut Expr {
+        // A changed child can invalidate information on any of its ancestors.
+        // The processing pass repopulates these tables after rewriting the tree.
+        self.flags.clear();
+        self.memberships.clear();
         let len = self.nodes.len();
         self.nodes.get_mut(id.0 as usize).unwrap_or_else(|| {
             panic!(

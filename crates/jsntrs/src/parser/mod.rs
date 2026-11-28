@@ -5,6 +5,7 @@
 //! at the foot of this file is the precedence table both phases assume.
 
 pub mod ast;
+pub(crate) mod literal;
 pub mod process;
 
 pub use ast::{

@@ -218,6 +218,12 @@ fn apply_binary_op(
         }
         // Membership.
         BinaryOp::In => {
+            if !crate::fast_path::testing::fast_paths_disabled()
+                && let Some(literals) = arena.literal_membership(rhs)
+            {
+                crate::fast_path::testing::record_hit();
+                return Ok(Value::Bool(literals.contains(&left)));
+            }
             let right = eval_operand(arena, rhs, input, env)?;
             Ok(Value::Bool(left.contained_in(&right)))
         }
