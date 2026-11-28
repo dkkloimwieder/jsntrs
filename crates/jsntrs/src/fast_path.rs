@@ -229,9 +229,16 @@ fn collect_pure_path(arena: &AstArena, node: NodeId) -> Option<Vec<String>> {
 /// Try to classify as a comparison fast path: `path = literal` or `path != literal`.
 fn try_comparison(arena: &AstArena, node: NodeId) -> Option<ComparisonFastPath> {
     let (bin_op, lhs, rhs) = match arena.get(node) {
-        Expr::Binary { op, lhs, rhs, .. } if *op == BinaryOp::Eq || *op == BinaryOp::Ne => {
-            (*op, *lhs, *rhs)
-        }
+        Expr::Binary {
+            op,
+            lhs,
+            rhs,
+            group: None,
+            keep_array: false,
+            focus: None,
+            index: None,
+            ..
+        } if matches!(op, BinaryOp::Eq | BinaryOp::Ne) => (*op, *lhs, *rhs),
         _ => return None,
     };
 
@@ -664,11 +671,16 @@ fn eval_comparison(cmp: &ComparisonFastPath, input: &Value) -> Option<Value> {
 
     let rhs_val = literal_to_value(&cmp.rhs);
     let matches = lhs.deep_equal(&rhs_val);
-    let result = match cmp.op {
-        ComparisonOp::Equal => matches,
-        ComparisonOp::NotEqual => !matches,
-    };
-    Some(Value::Bool(result))
+    Some(cmp.op.result(matches))
+}
+
+impl ComparisonOp {
+    fn result(self, equal: bool) -> Value {
+        Value::Bool(match self {
+            Self::Equal => equal,
+            Self::NotEqual => !equal,
+        })
+    }
 }
 
 /// Evaluate a function fast path.
@@ -988,31 +1000,64 @@ fn apply_func(func: &FuncFastPath, val: &Value) -> Option<Value> {
 
 // ── Tape-based evaluation (raw bytes, no Value tree) ───────────────
 
-/// Evaluate a pure dotted path directly on raw JSON bytes using simd-json's tape.
-/// Returns `Some(Value)` on success, `None` if the fast path doesn't apply.
-///
-/// This avoids building the full Value tree — only leaf values at the end of
-/// the path are converted to `Value`. For 100K products with 10 fields each,
-/// this means ~100K leaf conversions instead of ~1.5M Value allocations.
-///
-/// A document the tape parser rejects also yields `None`. That covers real
-/// syntax errors and the number literals simd-json refuses but `JSON.parse`
-/// accepts (oversized integers, exponents that overflow to infinity); the
-/// general route re-parses through [`Value::from_json_bytes`], whose lenient
-/// retry accepts the latter and reports `D0000` for the former.
-pub fn eval_tape_path(fast_path: &FastPath, json_bytes: &[u8]) -> Option<Value> {
-    if testing::fast_paths_disabled() {
-        return None;
-    }
-    let FastPath::PurePath(segments) = fast_path else {
-        return None;
-    };
+/// A field path that can run on a shared parse of the input bytes.
+pub(crate) struct TapePath<'a> {
+    segments: &'a [String],
+    comparison: Option<(ComparisonOp, &'a Literal)>,
+}
 
+impl FastPath {
+    pub(crate) fn tape_path(&self) -> Option<TapePath<'_>> {
+        if testing::fast_paths_disabled() {
+            return None;
+        }
+        match self {
+            Self::PurePath(segments) => Some(TapePath {
+                segments,
+                comparison: None,
+            }),
+            Self::Comparison(cmp) => Some(TapePath {
+                segments: &cmp.path,
+                comparison: Some((cmp.op, &cmp.rhs)),
+            }),
+            _ => None,
+        }
+    }
+}
+
+impl TapePath<'_> {
+    pub(crate) fn eval(&self, root: tape::Value<'_, '_>) -> Option<Value> {
+        use simd_json::prelude::*;
+
+        let leaf = tape_walk(root, self.segments);
+        let result = match (self.comparison, leaf) {
+            (None, leaf) => leaf.into_value(),
+            (Some(_), TapeStep::Undefined) => Value::Bool(false),
+            (Some((op, rhs)), TapeStep::One(v)) if !v.is_array() => {
+                let equal = match rhs {
+                    Literal::Null => v.is_null(),
+                    Literal::Bool(b) => v.as_bool() == Some(*b),
+                    Literal::Number(n) => v.cast_f64() == Some(*n),
+                    Literal::String(s) => v.as_str() == Some(s.as_str()),
+                };
+                op.result(equal)
+            }
+            // Array-valued operands follow the general evaluator's sequence rules.
+            (Some(_), _) => return None,
+        };
+        testing::record_hit();
+        Some(result)
+    }
+}
+
+/// Evaluate a field path or scalar comparison without building the input tree.
+/// On unsupported shapes or parser rejection, the caller uses its ordinary
+/// evaluation and lenient number parsing.
+pub fn eval_tape_path(fast_path: &FastPath, json_bytes: &[u8]) -> Option<Value> {
+    let path = fast_path.tape_path()?;
     let mut buf = json_bytes.to_vec();
     let tape = simd_json::to_tape(&mut buf).ok()?;
-
-    testing::record_hit();
-    Some(tape_walk(tape.as_value(), segments))
+    path.eval(tape.as_value())
 }
 
 /// Intermediate result of a per-segment tape walk: the collapsed value at
@@ -1033,21 +1078,27 @@ enum TapeStep<'tape, 'input> {
 /// to object-chain mode, which suppresses the terminal flatten. If path
 /// semantics change in `eval_pure_path` or `evaluator::eval_name`, update
 /// this function to match.
-fn tape_walk(root: tape::Value<'_, '_>, segments: &[String]) -> Value {
+fn tape_walk<'t, 'i>(root: tape::Value<'t, 'i>, segments: &[String]) -> TapeStep<'t, 'i> {
     let mut cur = TapeStep::One(root);
     for segment in segments {
         cur = match cur {
-            TapeStep::Undefined => return Value::Undefined,
+            TapeStep::Undefined => break,
             TapeStep::One(tv) => tape_path_step(segment, tv),
             TapeStep::Many(nodes) => tape_step_over(segment, nodes),
         };
     }
-    match cur {
-        TapeStep::Undefined => Value::Undefined,
-        TapeStep::One(tv) => tape_to_value(tv),
-        TapeStep::Many(nodes) => {
-            let items: Vec<Value> = nodes.into_iter().map(tape_to_value).collect();
-            Value::Array(Rc::from(items))
+    cur
+}
+
+impl TapeStep<'_, '_> {
+    fn into_value(self) -> Value {
+        match self {
+            Self::Undefined => Value::Undefined,
+            Self::One(tv) => tape_to_value(tv),
+            Self::Many(nodes) => {
+                let items: Vec<Value> = nodes.into_iter().map(tape_to_value).collect();
+                Value::Array(Rc::from(items))
+            }
         }
     }
 }
@@ -1475,6 +1526,49 @@ mod tests {
         let result = expr.evaluate_bytes(json.as_bytes()).unwrap();
         let arr = result.as_array().unwrap();
         assert_eq!(arr.len(), 3);
+    }
+
+    #[test]
+    fn tape_comparisons_preserve_types_and_path_collapse() {
+        for (source, json, expected) in [
+            ("a = 1", r#"{"a":"1"}"#, false),
+            ("a = 9007199254740992", r#"{"a":9007199254740993}"#, true),
+            ("a = 0", r#"{"a":-0.0}"#, true),
+            ("a = true", r#"{"a":false,"\u0061":true}"#, true),
+            ("a = null", r#"{"a":null}"#, true),
+            ("a != null", "{}", false),
+            ("a != false", r#"{"a":{"large":[1,2]}}"#, true),
+            ("a.b = 'x'", r#"{"a":[{"b":["x"]}]}"#, true),
+        ] {
+            let expr = Expression::compile(source).unwrap();
+            let want = Value::Bool(expected);
+            assert_eq!(
+                eval_tape_path(expr.fast_path_info(), json.as_bytes()),
+                Some(want.clone()),
+                "{source} on {json}"
+            );
+            assert_eq!(expr.evaluate(json).unwrap(), want);
+            assert_eq!(expr.evaluate_bytes(json.as_bytes()).unwrap(), want);
+            assert_fast_matches_full(source, json);
+        }
+    }
+
+    #[test]
+    fn tape_comparisons_hand_arrays_and_rejected_numbers_to_the_evaluator() {
+        let expr = Expression::compile("a.b != 1").unwrap();
+        for (json, expected) in [
+            (r#"{"a":{"b":[1]}}"#, true),
+            (r#"{"a":[{"b":[]}]}"#, true),
+            (r#"{"a":{"b":1e400}}"#, true),
+        ] {
+            assert!(eval_tape_path(expr.fast_path_info(), json.as_bytes()).is_none());
+            assert_eq!(
+                expr.evaluate_bytes(json.as_bytes()).unwrap(),
+                Value::Bool(expected),
+                "{json}"
+            );
+        }
+        assert_eq!(expr.evaluate_bytes(b"{bad").unwrap_err().code, "D0000");
     }
 
     #[test]

@@ -98,7 +98,7 @@ impl Expression {
 
     /// Evaluate this expression against a JSON string.
     ///
-    /// Simple dotted paths can read simd-json's tape directly. Otherwise,
+    /// Simple field paths and scalar comparisons can read the JSON tape directly. Otherwise,
     /// this method parses a [`Value`] and calls [`Self::evaluate_value`].
     /// An empty string or the exact text `null` represents absent input.
     /// Pass [`Value::Null`] to [`Self::evaluate_value`] to evaluate a JSON null.
@@ -113,7 +113,6 @@ impl Expression {
             return self.evaluate_value(&Value::Undefined);
         }
 
-        // Try tape-based evaluation for pure paths (no Value tree).
         if let Some(result) = fast_path::eval_tape_path(&self.fast_path, json.as_bytes()) {
             return Ok(result);
         }
