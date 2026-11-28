@@ -1396,6 +1396,53 @@ fn concat_case_conversion_preserves_signature_errors() {
 }
 
 #[test]
+fn rust_value_paths_flatten_undefined_array_elements_to_null() {
+    // JSON text cannot encode an undefined array element, but Rust callers can.
+    let field = Value::Array(Rc::from([Value::Undefined]));
+    let object = Value::Object(Rc::new([("a".into(), field.clone())].into_iter().collect()));
+    let root = Value::Array(Rc::from([object.clone()]));
+    let queries = ["a", "a = null", "a != null", "$type(a)", "a in [null]"];
+    let expected = [
+        Value::Null,
+        Value::Bool(true),
+        Value::Bool(false),
+        Value::String("null".into()),
+        Value::Bool(true),
+    ];
+    let stream = jsntrs::StreamEvaluator::new(
+        queries
+            .iter()
+            .map(|src| Expression::compile(src).unwrap())
+            .collect(),
+    );
+    for (slot, value) in expected.into_iter().enumerate() {
+        let expr = Expression::compile(queries[slot]).unwrap();
+        set_fast_paths_disabled(true);
+        let general = expr.evaluate_value(&root);
+        set_fast_paths_disabled(false);
+        assert_eq!(general.unwrap(), value, "{}", queries[slot]);
+        assert_eq!(
+            expr.evaluate_value(&root).unwrap(),
+            value,
+            "{}",
+            queries[slot]
+        );
+        assert_eq!(
+            stream.eval_one(&root, slot).unwrap(),
+            value,
+            "{}",
+            queries[slot]
+        );
+    }
+    // A direct object lookup has no auto-mapping step. Its array stays intact.
+    let direct = Expression::compile("a")
+        .unwrap()
+        .evaluate_value(&object)
+        .unwrap();
+    assert!(same_data(&direct, &field));
+}
+
+#[test]
 fn fast_paths_match_general_evaluator() {
     let env = new_custom_env(&[]);
     let mut mismatches: Vec<String> = Vec::new();

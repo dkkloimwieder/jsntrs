@@ -269,7 +269,7 @@ fn eval_inner(
                 if group.is_some() {
                     return eval_group_by(arena, cur_node, input, cur_env);
                 }
-                return eval_name(value, input);
+                return Ok(eval_name(value, input));
             }
             Expr::Wildcard { .. } => return eval_wildcard(input),
             // `**` is context-independent: jsonata-js runs the same
@@ -449,52 +449,40 @@ fn eval_variable(name: &str, input: &Value, env: &Rc<Environment>) -> Value {
 
 /// Look up a field name in input, with auto-mapping over arrays.
 ///
-/// This is the authoritative implementation of path-step semantics.
-/// Simplified versions exist in `fast_path::eval_pure_path` and
-/// `fast_path::tape_walk` — update those if this logic changes.
-fn eval_name(name: &str, input: &Value) -> JsonataResult {
+/// Pre-parsed field paths and higher-order functions use this same lookup.
+/// The JSON tape walker mirrors its per-step flattening and singleton collapse.
+pub(crate) fn eval_name(name: &str, input: &Value) -> Value {
     match input {
-        Value::Object(obj) => match obj.get(name) {
-            Some(val) => Ok(val.clone()),
-            None => Ok(Value::Undefined),
-        },
+        Value::Object(obj) => obj.get(name).cloned().unwrap_or(Value::Undefined),
         Value::Array(arr) => {
-            // JSONata auto-maps field lookups across arrays.
             let mut seq = Sequence::with_capacity(arr.len());
             let mut field_found = false;
             for item in arr.iter() {
-                let val = eval_name(name, item)?;
-                if val.is_undefined() {
-                    continue;
-                }
-                field_found = true;
-                // Flatten plain arrays from navigating through arrays.
-                match val {
+                match eval_name(name, item) {
+                    Value::Undefined => continue,
                     Value::Array(inner) => {
-                        for sv in inner.iter() {
-                            seq.values.push(if sv.is_undefined() {
+                        // Auto-mapping flattens one array level. An undefined
+                        // element at that level occupies a JSON null slot.
+                        seq.values.extend(inner.iter().map(|v| {
+                            if v.is_undefined() {
                                 Value::Null
                             } else {
-                                sv.clone()
-                            });
-                        }
+                                v.clone()
+                            }
+                        }));
                     }
-                    other => {
-                        seq.append(other);
-                    }
+                    other => seq.append(other),
                 }
+                field_found = true;
             }
-            if seq.values.is_empty() {
-                if field_found {
-                    // Field exists but was empty array — return empty array.
-                    return Ok(Value::Array(Rc::from(vec![])));
-                }
-                return Ok(Value::Undefined);
+            if field_found && seq.values.is_empty() {
+                Value::Array(Rc::from([]))
+            } else {
+                seq.into_value()
             }
-            Ok(seq.into_value())
         }
         Value::Sequence(s) => eval_name(name, &s.collapse()),
-        _ => Ok(Value::Undefined),
+        _ => Value::Undefined,
     }
 }
 

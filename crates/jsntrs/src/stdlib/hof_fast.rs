@@ -560,7 +560,7 @@ fn flip_relational(op: BinaryOp) -> BinaryOp {
 /// lambda item can itself be an array, e.g. `$map([[{"x":1},{"x":2}]], fn)`.
 #[inline]
 pub fn get_field(item: &Value, field: &str) -> Value {
-    crate::fast_path::path_step(field, item)
+    crate::evaluator::eval_name(field, item)
 }
 
 /// Evaluate a binary op on two Values (for predicates and comparators).

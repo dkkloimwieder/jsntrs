@@ -300,7 +300,7 @@ pub(super) fn eval_group_by(
     // Evaluate the base expression without the group-by reduction.
     // We dispatch based on node type to avoid recursion back into eval_group_by.
     let base = match arena.get(node) {
-        Expr::Name { value, .. } => eval_name(value, input)?,
+        Expr::Name { value, .. } => eval_name(value, input),
         Expr::Path { .. } => eval_path(arena, node, input, env)?,
         Expr::Variable { name, .. } => eval_variable(name, input, env),
         Expr::Function { .. } => eval_function(arena, node, input, env)?,
@@ -470,7 +470,7 @@ fn eval_group_value(
 ) -> JsonataResult {
     match val_strategy {
         ValStrategy::Identity => Ok(group_input),
-        ValStrategy::FieldAccess(field) => eval_name(field, &group_input),
+        ValStrategy::FieldAccess(field) => Ok(eval_name(field, &group_input)),
         ValStrategy::FullEvalNoBindings(vn) => {
             // No $index/$key used — skip Environment::new_child.
             eval_no_stack_check(arena, *vn, &group_input, env)

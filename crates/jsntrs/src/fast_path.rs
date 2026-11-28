@@ -418,59 +418,16 @@ pub fn eval_fast_with_bindings(fast_path: &FastPath, input: &Value) -> Option<Va
     eval_fast(fast_path, input)
 }
 
-/// Walk a pre-parsed Value through pure path segments with array auto-mapping.
-///
-/// Simplified version of `evaluator::eval_name` — handles only the pure-path
-/// case: no `Sequence` and no Undefined→Null substitution. The `field_found`
-/// distinction it once skipped now lives in [`path_step`], which this calls
-/// per segment, so an empty-array field collapses to `[]` here too. If path
-/// semantics change in `eval_name`, update both functions to match.
+/// Walk pre-parsed fields with the ordinary evaluator's array auto-mapping.
 fn eval_pure_path(segments: &[String], input: &Value) -> Value {
     let mut current = input.clone();
     for segment in segments {
-        current = path_step(segment, &current);
+        current = crate::evaluator::eval_name(segment, &current);
         if current.is_undefined() {
             return Value::Undefined;
         }
     }
     current
-}
-
-/// One path step with array auto-mapping (mirror of `evaluator::eval_name`):
-/// nested arrays auto-map recursively, each array level flattens one level
-/// of array-valued results and collapses (0 → undefined, 1 → unwrapped,
-/// n → array), so `a.b` on `{"a": [[{"b": 1}]]}` yields 1. A field that
-/// resolved on some item but contributed no values (empty-array field)
-/// collapses to `[]`, not undefined — this keeps `$exists(a.b)` true on
-/// `{"a": [{"b": []}]}` like the general path.
-pub(crate) fn path_step(segment: &str, input: &Value) -> Value {
-    match input {
-        Value::Object(obj) => obj.get(segment).cloned().unwrap_or(Value::Undefined),
-        Value::Array(arr) => {
-            let mut results = Vec::new();
-            let mut field_found = false;
-            for item in arr.iter() {
-                match path_step(segment, item) {
-                    Value::Undefined => {}
-                    Value::Array(inner) => {
-                        field_found = true;
-                        results.extend(inner.iter().cloned());
-                    }
-                    other => {
-                        field_found = true;
-                        results.push(other);
-                    }
-                }
-            }
-            match results.len() {
-                0 if field_found => Value::Array(Rc::from(results)),
-                0 => Value::Undefined,
-                1 => results.into_iter().next().unwrap_or(Value::Undefined),
-                _ => Value::Array(Rc::from(results)),
-            }
-        }
-        _ => Value::Undefined,
-    }
 }
 
 /// Count matches along a pure path without materializing values.
@@ -1065,7 +1022,7 @@ impl TapeStep<'_, '_> {
     }
 }
 
-/// One path step on a single tape node (tape mirror of `path_step`).
+/// One path step on a single tape node (tape mirror of `eval_name`).
 fn tape_path_step<'t, 'i>(segment: &str, tv: tape::Value<'t, 'i>) -> TapeStep<'t, 'i> {
     if let Some(obj) = tv.as_object() {
         // ObjectMap::insert keeps the last value for a repeated JSON key.
@@ -1083,7 +1040,7 @@ fn tape_path_step<'t, 'i>(segment: &str, tv: tape::Value<'t, 'i>) -> TapeStep<'t
     TapeStep::Undefined
 }
 
-/// Auto-map a segment over tape nodes (tape mirror of `path_step`'s array
+/// Auto-map a segment over tape nodes (tape mirror of `eval_name`'s array
 /// arm): recurse into nested arrays, flatten one level of array-valued
 /// results, collapse 0/1/n. A field found but contributing no values
 /// collapses to an empty `Many` (materializes as `[]`), like `path_step`.

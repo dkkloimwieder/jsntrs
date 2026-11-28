@@ -194,7 +194,7 @@ fn eval_path_step_no_group(
 
     // For Name nodes with groups, evaluate as a plain name lookup.
     match arena.get(step) {
-        Expr::Name { value, .. } => eval_name(value, input),
+        Expr::Name { value, .. } => Ok(eval_name(value, input)),
         Expr::Variable { name, .. } => Ok(eval_variable(name, input, env)),
         _ => eval_path_step(
             arena,
