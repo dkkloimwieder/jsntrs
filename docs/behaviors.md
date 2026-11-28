@@ -1,6 +1,9 @@
 # Expected Behaviors Catalog
 
-This document provides complete truth tables and edge case documentation for gnata's JSONata implementation. It serves as the definitive behavioral reference for the Rust port.
+This catalog starts from the Go implementation and records current jsntrs
+behavior where indicated. Use the language sources listed in
+[the project guide](../CLAUDE.md#the-target-is-the-specification-not-jsonata-js)
+to resolve questions about the specification.
 
 ---
 
@@ -17,7 +20,7 @@ Source: `internal/evaluator/value.go:146-177`
 | `true` | bool | `true` | |
 | `false` | bool | `false` | |
 | `""` | string | `false` | empty string |
-| `"0"` | string | `true` | non-empty string (differs from JS!) |
+| `"0"` | string | `true` | non-empty string |
 | `"false"` | string | `true` | non-empty string |
 | `"hello"` | string | `true` | |
 | `0` | float64 | `false` | |
@@ -91,7 +94,7 @@ Source: `functions/numeric_funcs.go`
 
 ### 1.3 String Coercion (`stringifyValue`)
 
-Source: `internal/evaluator/eval_helpers.go:27-49`
+Source: `stringifyValue` in Go and `Value::stringify` in jsntrs.
 
 | Input | Type | Result | Notes |
 |---|---|---|---|
@@ -101,8 +104,9 @@ Source: `internal/evaluator/eval_helpers.go:27-49`
 | `3.14` | float64 | `"3.14"` | |
 | `1e20` | float64 | `"100000000000000000000"` | decimal (< 1e21) |
 | `1e21` | float64 | `"1e+21"` | scientific (>= 1e21) |
-| `1e-7` | float64 | `"1e-7"` | scientific (< 5e-7) |
-| `5e-7` | float64 | `"0.0000005"` | decimal (>= 5e-7) |
+| `1e-7` | float64 | `"1e-7"` | scientific |
+| `5e-7` | float64 | `"5e-7"` | jsntrs uses scientific notation below `1e-6` |
+| `1e-6` | float64 | `"0.000001"` | decimal |
 | `NaN` | float64 | error **D3001** | Go said `"null"`; see below |
 | `Inf` | float64 | error **D3001** | Go said `"null"`; see below |
 | `true` | bool | `"true"` | |
@@ -149,9 +153,8 @@ composite must expect D1001 here.
 
 ### 1.4 Number Formatting (`FormatFloat`)
 
-Source: `internal/evaluator/eval_helpers.go:72-86`
-
-Must match JavaScript's `Number.toString()` exactly. Rules:
+The table describes the historical Go helper `FormatFloat` in
+`internal/evaluator/eval_helpers.go`.
 
 | Condition | Format | Example |
 |---|---|---|
@@ -162,7 +165,13 @@ Must match JavaScript's `Number.toString()` exactly. Rules:
 | `abs(n) >= 1e21` | scientific | `1e21` -> `"1e+21"` |
 | scientific exponent | cleaned | `"1e+21"` (no leading zeros in exponent) |
 
-Numbers have a **single** representation, the `Value::Number(f64)` variant in `crates/jsntrs/src/value.rs`. JSON input is converted to f64 at parse time (`Value::from_json`, via `n.as_f64()`), so integers beyond 2^53 are not preserved verbatim -- extra digits are lost on ingest. JSON output goes through `ryu-js` (`Value::write_json`), and `&`/`$string` coercion through `format_float` (`value::format`, re-exported from `value.rs`), which applies the 15-significant-digit cast first.
+jsntrs stores numbers as `Value::Number(f64)`. JSON decoders convert numbers
+to `f64` at input. An integer beyond 2^53 can lose precision.
+`Value::write_json` uses `ryu-js` for exact ECMAScript decimal rendering.
+The decimal range for nonzero magnitudes is `1e-6 <= abs(n) < 1e21`.
+`$string` and `&` first round non-integral numbers to 15 significant digits.
+See [ECMAScript Number::toString](https://tc39.es/ecma262/#sec-numeric-types-number-tostring)
+and [the builtin details](spec.md#521-string-string_funcsgo17).
 
 *Go reference:* the Go engine kept a second numeric type, `json.Number`, whose `FormatNumber` returned plain integers and decimals **verbatim** (converting to float64 only when the raw string contained `e` or `E`) to preserve precision beyond 2^53. That path was deliberately not ported.
 
@@ -172,23 +181,16 @@ Numbers have a **single** representation, the `Value::Number(f64)` variant in `c
 
 ### 2.0 What the specification actually requires (provenance)
 
-Read this before treating any row below as normative. **The JSONata
-language documentation does not publish an error-code catalog.** Its
-source tree (`jsonata-js/jsonata/docs/`) has 29 pages and none of them is
-an error reference; only six codes are named anywhere in it, and only one
-of those is named as a language rule:
+The JSONata language documentation has no error-code catalog. The
+2.2-era source audit found six codes. It identified S0217 as the only
+one that the documentation attached to a language rule in that version.
 
-- **S0217** — *"It is implemented by static analysis of the expression at
-  compile time and can only be used within expressions that navigate
-  through that target parent value in the first place. If, for any
-  reason, the parent location cannot be determined, then a **static
-  error (S0217)** is thrown."* (Path Operators, `%` (Parent)). This is
-  the only code the documentation attaches to a language rule — and it
-  requires the error to be **static**, i.e. raised when the expression is
-  compiled. jsntrs raises S0217 at **evaluation** time
-  (`evaluator/mod.rs`), so `false ? % : 1` evaluates to `1` here and is a
-  compile error in the reference. Tracked as a finding, not fixed: making
-  it static needs the compile-time parent-resolution analysis.
+- **S0217** is the static error for a parent location that the compiler
+  cannot determine. In jsntrs, `parser::process::check_parent_context`
+  rejects a `%` outside a navigating position at compile time. For example,
+  `false ? % : 1` fails to compile. A `%` in a navigating position can still
+  raise S0217 at evaluation time. See [JSONata's parent operator](https://docs.jsonata.org/path-operators#-parent)
+  and [the remaining parent analysis gaps](spec.md#deviation-s0217-is-a-static-error-jsntrs-8kn).
 - **S0202** and **T1006** — named only inside two *illustrative* error
   objects (Embedding and Extending JSONata). They show shape, not law.
 - **D1011**, **D1012**, **D2015** — the Configuring Guardrails page,
@@ -199,11 +201,13 @@ of those is named as a language rule:
   none of them: its depth cap reports **U1001** and its cancellation flag
   reports **D3001**.
 
-Everything else in this catalog is inherited vocabulary. The only
-complete definition of the other codes is `errorCodes` in jsonata-js
-(2.2.2, `jsonata.js:5446`), which is authority of last resort. Rows below
-therefore describe **what jsntrs emits**, and the *Notes* column flags
-where that sits outside the inherited definition.
+The 2.3.0 language guide specifies D1014 when a transform location
+selects a function or an object outside the copied document.
+[Transform operator](https://docs.jsonata.org/other-operators)
+
+For the remaining inherited codes, consult the `errorCodes` table in the
+version of jsonata-js under comparison. The tables below describe the
+codes that jsntrs emits.
 
 ### 2.0.1 What an error carries
 
@@ -261,6 +265,10 @@ construct that raised the error. The documentation supplies no rule to
 re-derive them from, so they stay pinned with a note in the case
 (`rust-error-tokens/case024`-`case026`) rather than being guessed at.
 
+jsonata-js 2.3.0 preserves the operand's error token in these cases.
+The fixtures and the comparison above record 2.2.2 behavior.
+[jsonata-js 2.3.0 release notes](https://github.com/jsonata-js/jsonata/releases/tag/v2.3.0)
+
 ### 2.1 Syntax/Lexer Errors (S0xxx)
 
 | Code | Trigger | Notes |
@@ -271,6 +279,8 @@ re-derive them from, so they stay pinned with a note in the case
 | S0104 | `\u` not followed by four hex digits | |
 | S0105 | Unterminated backtick-quoted name | |
 | S0106 | Unclosed block comment `/*` | |
+| S0107 | A template ends before its matching closing delimiter | Inherited code for a syntax error described in JSONata 2.3.0. |
+| S0108 | A template contains an unescaped `}` in its literal text | Inherited code for a syntax error described in JSONata 2.3.0. |
 | S0201 | Syntax error at a token; also "unexpected end of expression" for a truncated prefix (`a[`, `a.b.`, `$a := `) | reference reports S0203/S0207 for those three |
 | S0202 | Expected token `X`, got `Y` | |
 | S0203 | Expected `X` before end of expression | |
@@ -285,7 +295,7 @@ re-derive them from, so they stay pinned with a note in the case
 | S0214 | Right side of `@`/`#` is not a variable name | |
 | S0215 | Context variable binding must precede predicates on a step | |
 | S0216 | Context variable binding must precede the order-by clause | |
-| S0217 | `%` cannot be resolved to a parent | **raised at evaluation, not compile time** — see §2.0 |
+| S0217 | `%` cannot be resolved to a parent | Compile-time rejection outside a navigating position. Some expressions still raise it at evaluation time. See §2.0. |
 | S0301 | Empty regex literal | |
 | S0302 | Invalid regex flag / unterminated regex | |
 | S0401 | Type parameters applied to something other than a function or array | |
@@ -307,7 +317,7 @@ S0206 is "Unknown expression type" and jsntrs has no site for it.
 | T1006 | Attempted to invoke a non-function | the generic variant; documented shape (§2.0.1) |
 | T1007 | Partially applying a name bound without `$` | the "did you mean `$x`?" variant |
 | T1008 | Attempted to partially apply a non-function | the generic variant, including `$undefinedvar(?)` |
-| T1010 | Matcher function does not return the expected object structure | |
+| T1010 | Custom matcher returns an invalid match or continuation | Applies to `$contains`, `$split`, `$match`, and `$replace`. See §4.10.7 of [the Go and Rust behavior reference](spec.md#4107-calling-a-matcher-function). |
 | T2001 | Left operand of an arithmetic operator is not a number | |
 | T2002 | Right operand of an arithmetic operator is not a number | |
 | T2003 | Left side of `..` is not an integer | |
@@ -325,16 +335,17 @@ S0206 is "Unknown expression type" and jsntrs has no site for it.
 | Code | Trigger | Notes |
 |---|---|---|
 | D1001 | Non-finite arithmetic result (`1e308 * 10`) | `/` is exempt: `5/0` yields Infinity and errors only when consumed |
-| D1002 | Unary minus on a non-numeric value; **also** an invalid regex in the match path | the second use sits outside the inherited definition ("cannot negate a non-numeric value") |
-| D1004 | `$replace` pattern matches a zero-length string | |
+| D1002 | Unary minus on a non-numeric value, or a direct call to an invalid regex literal | The regex case includes `~>` and extends the inherited meaning. |
+| D1004 | `$replace` pattern matches a zero-length string | Applies to regex and custom matchers. |
 | D1009 | Two key definitions evaluate to the same key | |
+| D1014 | A transform location selects a function or an object outside the copied document | Specified in JSONata 2.3.0. |
 | D2014 | `..` would allocate more than 1e7 elements | |
-| D3001 | String function applied to Infinity/NaN; **also** modulo by zero; **also** evaluation cancelled | only the first matches the inherited definition — see §2.4 |
+| D3001 | Bare non-finite number cast to a string, modulo by zero, cancellation, or a transform copy larger than 10,000,000 values | See §2.4 for jsntrs limits. |
 | ~~D3006~~ | *Retired 2026-08-15 (jsntrs-89k).* Was raised for a missing required argument by `$not`, `$eval`, `$formatNumber`, `$formatInteger`, `$parseInteger` and `$match`. It appeared in no catalog and in no documentation, and nothing pinned it, so those six sites now raise **T0410** like the other twenty. |
 | D3010 | `$replace` empty pattern; invalid regex to `$contains`/`$split`; malformed `$base64decode`; **also** `$append`/`$pad` size caps | the size caps are jsntrs-local guardrails |
-| D3011 | `$replace` fourth argument is not a positive number | |
+| D3011 | `$replace` fourth argument is a negative number | Zero is allowed. A value of the wrong type raises T0410. |
 | D3012 | `$replace` replacement value is not a string | |
-| D3020 | `$split` third argument is not a positive number | |
+| D3020 | `$split` third argument is a negative number | Zero is allowed. A value of the wrong type raises T0410. |
 | D3030 | `$number` cannot cast the value | |
 | D3050 | `$reduce` function takes fewer than two arguments | |
 | D3060 | `$sqrt` of a negative number | |
@@ -352,7 +363,7 @@ S0206 is "Unknown expression type" and jsntrs has no site for it.
 | D3134 | Timezone specifier has more than four digits | |
 | D3135 | No matching `]` in a date/time picture | |
 | D3136 | Picture is missing specifiers needed to parse the timestamp | |
-| D3137 | `$error()` | message passthrough |
+| D3137 | `$error()`, invalid regex in `$match` or `$replace`, or some integer and date formatting or parsing failures | `$error()` passes through the supplied message. |
 | D3138 | `$single` matched more than one result | |
 | D3139 | `$single` matched nothing | |
 | D3140 | Malformed URL to `$decodeUrl`/`$decodeUrlComponent`; **also** an unpaired surrogate in a `\uXXXX` string escape | the lexer use sits outside the inherited definition |
@@ -362,9 +373,9 @@ S0206 is "Unknown expression type" and jsntrs has no site for it.
 
 | Code | Trigger | Notes |
 |---|---|---|
-| U1001 | Lambda call depth exceeds `DEFAULT_MAX_CALL_DEPTH` (100), or the tail-call trampoline exceeds depth × 10,000 iterations | U1001 is in no catalog; the documentation's only U1001 is a *user-supplied* code in a third-party ReDoS example (Configuring Guardrails). The reference's stack guardrail is D1011 |
+| U1001 | Lambda call depth exceeds `DEFAULT_MAX_CALL_DEPTH` (100), tail calls exceed depth × 10,000 iterations, or a transform copy exceeds 1,000 nested containers | jsntrs resource limit. The reference uses D1011 for its stack guardrail. |
 | D3001 | Evaluation cancelled via the cancellation flag | the documented analogue is D1012 ("Evaluation timeout"), on a page that disclaims being the language |
-| D0000 | Not a JSONata error: malformed JSON *input*, and internal invariant violations that should be unreachable | never produced by evaluating a well-formed input |
+| D0000 | Invalid JSON input, out-of-range index in `StreamEvaluator::replace` or `remove`, or an internal invariant violation | jsntrs API and internal error code. |
 
 ---
 
@@ -705,17 +716,10 @@ has something to flag:
 Returning a wrapped one-item sequence instead was jsntrs-by0; `sort_evaluated_items`
 in `evaluator/mod.rs` carries the derivation.
 
-**2. Empty operands.** An operand that selected *nothing* gives undefined —
-there is no sequence to permute (`x^(y)` where `x` is missing). An operand
-that selected one value which *happens to be an empty array* is the different
-case § Q2 of `docs/sequence-and-keep-array.md` describes; **jsntrs-jys settles
-it as undefined** (`a^($)` on `{"a":[]}`). Do not re-derive Q2 from the two
-engines: they disagree, and the documentation uses both vocabularies without
-ranking them. (This entry records the settled answer, which lands with
-jsntrs-jys; before it, the stage passed an empty matched array through
-unchanged and answered `[]`. If a `^` over an empty matched array still
-answers `[]`, jsntrs-jys has not landed — the sort rules above are unaffected
-either way, since the stage only ever permutes what its operand hands it.)
+**2. Empty operands.** A missing operand leaves an empty sequence to sort, so
+`x^(y)` yields undefined where `x` is missing. On `{"a":[]}`, `a^($)` yields
+undefined because the sort processes the array's zero elements (jsntrs-jys).
+Plain `a` yields `[]`. See [the resolved Q2](sequence-and-keep-array.md#q2-a-sort-over-an-empty-matched-array).
 
 **3. The keep-array marker rides across the sort unchanged**, and it does not
 matter which side of the `^(…)` it was written on — S10 puts `[]` "on any step
@@ -744,14 +748,10 @@ Three places make that work, and all three are load-bearing:
 - **Re-apply it to the sorted result.** The permutation does not consume the
   flag, so `eval_sort` marks the output again.
 
-**4. The parent-tracking branch behaves identically.** A sort whose terms
-mention `%` runs through `eval_sort_with_parent_tracking` instead, and takes
-the same keep-singleton argument, so `a[]^(%.k)` on `{"a":{"b":1},"k":2}` is
-`[{"b":1}]` (jsntrs-09h). R8's third bullet is why: there is one Sort stage in
-§ path processing, not two, so the rule cannot depend on whether the key
-mentions `%`. One asymmetry survives and is recorded as open in
-`docs/sequence-and-keep-array.md` §4.1 — over an operand that matched an empty
-array the two branches still answer differently.
+**4. Parent tracking preserves the same result shape.** A sort that uses
+`%` in a key runs through `eval_sort_with_parent_tracking`.
+`a[]^(%.k)` on `{"a":{"b":1},"k":2}` yields `[{"b":1}]` (jsntrs-09h).
+Both sort paths yield undefined for a matched empty array (jsntrs-jys).
 
 **5. Inside a tuple path, a sort step may empty the context set.** The path
 loop's "no contexts left → undefined" early return is skipped for a sort step
@@ -771,31 +771,34 @@ sequence.
 
 ## 9. Transform Behavior
 
-Source: `internal/evaluator/eval_transform.go`
+jsntrs makes a copy of the input with shared containers. It evaluates the
+pattern against that copy and rewrites containers with copy-on-write.
+It identifies targets by object identity and keeps the original input intact.
 
-1. Input is deep-cloned first (original is never mutated)
-2. Pattern is evaluated against the cloned input
-3. For each matching object in the input:
-   a. Update expression is evaluated -> must return object (T2011)
-   b. Update fields are merged into the target
-   c. Delete expression is evaluated -> must return string or array of strings (T2012)
-   d. Named fields are removed from the target
-4. Non-object pattern matches are validated but not mutated
+Both clauses evaluate against the original matching object. An update object
+supplies fields to add or replace. The delete clause accepts a field name or
+an array of field names. A clause that yields null or undefined does nothing.
+Other update values raise T2011. Other delete values raise T2012.
+
+When the pattern produces a defined result with no object targets, jsntrs
+validates the clauses against the document and returns it without edits.
+See [the transform operator](https://docs.jsonata.org/other-operators)
+and [the implementation notes](spec.md#413-transform-operator-eval_transformgo).
 
 ---
 
 ## 10. Group-By Behavior
 
-Source: `internal/evaluator/eval_group.go`
+For each item, jsntrs evaluates the key expressions in pair order. It skips
+undefined keys. Any other non-string value raises T1003. A key that occurs
+in two different pairs raises D1009. After grouping, jsntrs evaluates one
+value per key in first-seen order and omits undefined values from the result.
 
-1. Input is coerced to array
-2. For each item, key expression is evaluated (must be string -> T1003)
-3. Items are grouped by key, preserving first-seen key order
-4. For each group, value expression is evaluated with:
-   - `$index` bound to the position of the first item in the group
-   - `$key` bound to the group key
-5. Duplicate keys across different pair sets -> Error D1009
-6. Result is an OrderedMap with group keys in first-seen order
+The value sees the single member or the array of group members. Standard
+grouping provides `$index` for the first member's position and `$key` for
+the group key. Tuple grouping uses the member environments, which carry
+their own bindings. See [the grouping guide](https://docs.jsonata.org/sorting-grouping#grouping)
+and [the details on empty bases and tuple bindings](spec.md#412-group-by-eval_groupgo).
 
 ---
 
@@ -820,7 +823,11 @@ Source: `functions/hof_funcs.go`
 | 2 | `[value, index]` |
 | 3+ | `[value, index, array]` |
 
-Built-in functions used as HOF callbacks always receive `[value]` only.
+This table applies to array callbacks such as `$map` and `$filter`. For
+`$each` and `$sift`, the second parameter is the key and the third is
+the object. These calls pass only the value to a builtin callback.
+`$reduce` passes the accumulator and value, and supplies the index and
+array when the lambda declares those parameters.
 
 ### 11.4 Tail-Call Optimization
 
@@ -838,5 +845,5 @@ Built-in functions used as HOF callbacks always receive `[value]` only.
 | `$` | Current focus (input to current expression) |
 | `$$` | Root input (bound at top level) |
 | `%` | Parent value in path context (navigates environment chain) |
-| `$index` | Loop index in group-by / HOF context |
-| `$key` | Group key in group-by context |
+| `$index` | First member's index in a standard group-by value |
+| `$key` | Key in a standard group-by value |

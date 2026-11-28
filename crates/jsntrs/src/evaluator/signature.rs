@@ -212,10 +212,7 @@ fn validate_one_arg(spec: &ParamSpec, arg: &Value, pos: usize) -> Result<(), Jso
                 ),
             ));
         }
-        return Err(JsonataError::new(
-            "T0410",
-            format!("argument {pos} does not match function signature"),
-        ));
+        return Err(JsonataError::argument_type_mismatch(pos));
     }
 
     // Content-type validation for array elements.

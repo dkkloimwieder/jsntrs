@@ -1,6 +1,6 @@
 #![no_main]
 
-//! Fuzz target: verify write_json produces identical output to serde_json.
+//! Fuzz target: compare the output of `write_json` and `serde_json`.
 //!
 //! Generates arbitrary Value trees and asserts both serialization paths match.
 //! Any divergence (escaping, number formatting, structure) is a bug.

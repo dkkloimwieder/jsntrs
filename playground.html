@@ -500,7 +500,8 @@ import { keymap, ViewPlugin, Decoration } from '@codemirror/view';
 import { RangeSetBuilder } from '@codemirror/state';
 
 // --- WASM imports ---
-import init, { jsntrsCompile, jsntrsEvalHandle, jsntrsReleaseHandle, jsntrsFormat, jsntrsHighlight } from './pkg/jsntrs.js';
+import init, { jsntrsCompile, jsntrsEvalHandle, jsntrsReleaseHandle, jsntrsFormat } from './pkg/jsntrs.js';
+import { editorSpans } from './playground-highlight.mjs';
 
 // --- Theme ---
 const THEME_KEY = 'jsntrs-playground-theme';
@@ -595,7 +596,7 @@ const jsonataHighlighter = ViewPlugin.fromClass(class {
     const doc = view.state.doc.toString();
     if (!doc.trim()) return Decoration.none;
     try {
-      const spans = JSON.parse(jsntrsHighlight(doc));
+      const spans = editorSpans(doc);
       const builder = new RangeSetBuilder();
       for (const [start, end, type] of spans) {
         if (start < end && end <= doc.length && hlMarks[type]) {

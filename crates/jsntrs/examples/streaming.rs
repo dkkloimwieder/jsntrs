@@ -1,4 +1,4 @@
-//! StreamEvaluator: process multiple expressions against a stream of JSON events.
+//! `StreamEvaluator`: process multiple expressions against a stream of JSON events.
 
 use std::sync::Arc;
 
@@ -66,10 +66,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("\n=== Dynamic management ===");
     se.remove(amount_idx)?;
-    println!("  Removed amount expression (idx {})", amount_idx);
+    println!("  Removed amount expression (idx {amount_idx})");
 
-    let new_idx = se.compile(r#"$uppercase(user)"#)?;
-    println!("  Added $uppercase(user) at idx {}", new_idx);
+    let new_idx = se.compile(r"$uppercase(user)")?;
+    println!("  Added $uppercase(user) at idx {new_idx}");
 
     let input = Value::from_json_str(events[0])?;
     let results = se.eval_many(&input, &[new_idx, amount_idx])?;

@@ -5,8 +5,9 @@
         "bye": null
     },
     "bindings": {},
+    "divergence": "The transform adds hello and removes hi. The existing key bye keeps its place before the new key, per CLAUDE.md INV-KEY-ORDER and https://docs.jsonata.org/other-operators#transform.",
     "result": {
-        "hello": "world",
-        "bye": null
+        "bye": null,
+        "hello": "world"
     }
 }

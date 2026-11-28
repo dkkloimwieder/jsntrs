@@ -5,32 +5,13 @@
 
 /// Render one number the way `$string` (and `&`) must render it.
 ///
-/// This is the *scalar* arm of the `$string` cast, and it is deliberately the
-/// same two steps the container arm takes ([`Value::string_cast`] followed by
-/// the JSON writer): snap the value to 15 significant digits with
-/// [`string_cast_number`], then render that double exactly, with `ryu-js`.
-/// The rounding is the cast; the rendering is ECMAScript
-/// `Number.prototype.toString`, which `ryu-js` implements.
+/// The cast preserves integers and rounds other finite numbers to 15
+/// significant digits. It then formats the result with ECMAScript
+/// `Number.prototype.toString` rules. Numbers inside arrays and objects
+/// use the same cast.
 ///
-/// [`Value::string_cast`]: crate::Value::string_cast
-///
-/// Doing anything else here splits the engine against itself. Until
-/// jsntrs-nyn this function ran a port of Go's `FormatFloat(n, 'g', 15, 64)`
-/// pipeline whose scientific threshold (`exp < -1`) let every `|n| < 0.1`
-/// escape the cast, so `$string(0.04308013916015625)` answered
-/// `"0.04308013916015625"` while `$string([0.04308013916015625])` answered
-/// `"[0.0430801391601563]"` — one number, one function, two answers. No
-/// conformance case covered the band, which is how the split survived.
-///
-/// What the cast *is* is settled separately (jsntrs-jnv): the JSONata
-/// documentation never states a digit count, but its own worked examples are
-/// rounded, and the sentence delegating to `JSON.stringify` names a function
-/// whose replacer runs before the exact-number step. 15 digits is the live
-/// reference count, recorded as a deviation in `docs/spec.md`.
-///
-/// Non-finite input returns `"null"`. `$string` rejects those with `D1001`
-/// long before this, but the error payloads that report them come through
-/// here and pin that spelling.
+/// This function returns `"null"` for non-finite input. The JSONata
+/// `$string` function reports `D3001` for a bare non-finite number.
 pub fn format_float(n: f64) -> String {
     if !n.is_finite() {
         return "null".into();

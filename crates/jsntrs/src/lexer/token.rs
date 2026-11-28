@@ -12,6 +12,13 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TokenType {
     // Terminal tokens
+    #[cfg_attr(
+        not(feature = "internals"),
+        expect(
+            clippy::upper_case_acronyms,
+            reason = "EOF appears in parser diagnostics"
+        )
+    )]
     EOF,
     Name,     // bare identifier (not a keyword)
     Variable, // $name — value is text after $; "" for bare $
@@ -19,6 +26,12 @@ pub enum TokenType {
     Number,   // numeric literal
     Value,    // true | false | null
     Regex,    // /pattern/flags
+
+    TemplateStart,     // « or <<
+    TemplateText,      // decoded literal text
+    TemplateExprStart, // {
+    TemplateExprEnd,   // }
+    TemplateEnd,       // » or >>
 
     // Single-character operators. The `bp=` notes mirror
     // `parser::binding_power`, which is the authority — eight of them had

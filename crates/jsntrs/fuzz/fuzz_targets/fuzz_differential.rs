@@ -4,16 +4,21 @@
 //!
 //! Generates arbitrary item data, runs fast-path-recognized expressions
 //! with fast paths enabled and disabled (`fast_path::testing`), and
-//! asserts both produce identical results including error codes.
+//! asserts both produce the same ordered data or the same error code and token.
 
 use arbitrary::Arbitrary;
-use jsntrs::{ObjectMap, Value};
 use jsntrs::Expression;
+use jsntrs::{ObjectMap, Value};
 use libfuzzer_sys::fuzz_target;
 use std::rc::Rc;
 
+#[path = "../../tests/support/observed_value.rs"]
+mod observed_value;
+
+use observed_value::same_data;
+
 #[derive(Arbitrary, Debug)]
-enum Scalar {
+enum FieldValue {
     Missing,
     Null,
     Bool(bool),
@@ -21,26 +26,33 @@ enum Scalar {
     /// Mapped onto a small set of interesting floats (incl. 0.5 steps).
     Float(i16),
     Str(String),
+    Object(String),
 }
 
-impl Scalar {
+impl FieldValue {
     fn to_value(&self) -> Option<Value> {
         match self {
-            Scalar::Missing => None,
-            Scalar::Null => Some(Value::Null),
-            Scalar::Bool(b) => Some(Value::Bool(*b)),
-            Scalar::Int(n) => Some(Value::Number(f64::from(*n))),
-            Scalar::Float(n) => Some(Value::Number(f64::from(*n) / 2.0)),
-            Scalar::Str(s) => Some(Value::String(s.as_str().into())),
+            Self::Missing => None,
+            Self::Null => Some(Value::Null),
+            Self::Bool(b) => Some(Value::Bool(*b)),
+            Self::Int(n) => Some(Value::Number(f64::from(*n))),
+            Self::Float(n) => Some(Value::Number(f64::from(*n) / 2.0)),
+            Self::Str(s) => Some(Value::String(s.as_str().into())),
+            Self::Object(s) => {
+                let mut map = ObjectMap::default();
+                map.insert("z".into(), Value::String(s.as_str().into()));
+                map.insert("a".into(), Value::Null);
+                Some(Value::Object(Rc::new(map)))
+            }
         }
     }
 }
 
 #[derive(Arbitrary, Debug)]
 struct Item {
-    x: Scalar,
-    y: Scalar,
-    name: Scalar,
+    x: FieldValue,
+    y: FieldValue,
+    name: FieldValue,
 }
 
 #[derive(Arbitrary, Debug)]
@@ -106,11 +118,14 @@ fuzz_target!(|input: Input| {
 
     match (&fast, &general) {
         (Ok(a), Ok(b)) => {
-            let matches = (a.is_undefined() && b.is_undefined()) || jsntrs::deep_equal(a, b);
-            assert!(matches, "{expr}: fast {a:?} != general {b:?}");
+            assert!(same_data(a, b), "{expr}: fast {a:?} != general {b:?}");
         }
         (Err(a), Err(b)) => {
-            assert_eq!(a.code, b.code, "{expr}: fast err != general err");
+            assert_eq!(
+                (a.code, &a.token),
+                (b.code, &b.token),
+                "{expr}: fast {a:?} != general {b:?}"
+            );
         }
         _ => panic!("{expr}: fast {fast:?} != general {general:?}"),
     }

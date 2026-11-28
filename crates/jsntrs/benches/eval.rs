@@ -103,7 +103,7 @@ fn bench_eval(c: &mut Criterion) {
             let Some(input) = PreparedInput::from_file(path) else {
                 continue;
             };
-            group.bench_with_input(BenchmarkId::new("rust", size_name), &(), |b, _| {
+            group.bench_with_input(BenchmarkId::new("rust", size_name), &(), |b, ()| {
                 b.iter(|| {
                     let result = compiled
                         .evaluate_with_env(&input.value, &input.env)
@@ -124,7 +124,7 @@ fn bench_eval(c: &mut Criterion) {
             let Some(input) = PreparedInput::from_file(path) else {
                 continue;
             };
-            group.bench_with_input(BenchmarkId::new("rust", size_name), &(), |b, _| {
+            group.bench_with_input(BenchmarkId::new("rust", size_name), &(), |b, ()| {
                 b.iter(|| {
                     let result = compiled
                         .evaluate_with_env(&input.value, &input.env)
@@ -193,5 +193,28 @@ fn bench_end_to_end(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_eval, bench_end_to_end);
+/// Measure first-seen key collection separately from JSON parsing.
+fn bench_keys(c: &mut Criterion) {
+    let expr = Expression::compile("$keys($)").unwrap();
+    let mut group = c.benchmark_group("keys");
+    for (name, objects, distinct) in [
+        ("small", 8, 8),
+        ("unique_512", 512, 512),
+        ("unique_4096", 4096, 4096),
+        ("repeated_4096", 4096, 8),
+    ] {
+        let rows: Vec<_> = (0..objects)
+            .map(|i| {
+                let mut row = jsntrs::ObjectMap::default();
+                row.insert(format!("key{}", i % distinct).into(), Value::Null);
+                Value::Object(Rc::new(row))
+            })
+            .collect();
+        let input = Value::Array(rows.into());
+        group.bench_function(name, |b| b.iter(|| expr.evaluate_value(&input).unwrap()));
+    }
+    group.finish();
+}
+
+criterion_group!(benches, bench_eval, bench_end_to_end, bench_keys);
 criterion_main!(benches);

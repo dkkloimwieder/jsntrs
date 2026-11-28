@@ -4,7 +4,10 @@
 //! pretty-printed text with consistent indentation and line-breaking rules.
 
 use crate::error::JsonataError;
-use crate::parser::ast::{AstArena, BinaryOp, Expr, GroupExpr, NodeId, Signature, UnaryOp};
+use crate::lexer::{SourceComments, TEMPLATE_DELIMITER_LEN};
+use crate::parser::ast::{
+    AstArena, BinaryOp, Expr, GroupExpr, NodeId, Signature, TemplatePart, UnaryOp,
+};
 use crate::parser::{Parser, process_ast};
 
 /// One level of indentation in the multi-line layout.
@@ -32,155 +35,17 @@ const LINE_WIDTH: usize = 60;
 /// padding is in this set.
 const LEXER_SPACE: [char; 5] = [' ', '\t', '\n', '\r', '\u{b}'];
 
-/// A block comment extracted from source: `/* text */` with its byte offset.
-#[derive(Debug, Clone)]
-struct Comment {
-    text: String, // includes /* and */
-    pos: usize,   // byte offset of the /*
-}
-
-/// Source spans of the tokens a `/*` can hide inside.
-///
-/// The comment scan works on raw bytes, so anything that only *looks* like
-/// a comment marker has to be stepped over. Skipping string literals was
-/// not enough: a `/*` inside a backtick-quoted name came back out as a
-/// stray comment line — one more copy on every reformat — and a lone quote
-/// inside such a name made the scan read the rest of the source as an
-/// unclosed string, silently dropping every later comment (jsntrs-ecq.10).
-/// `highlight.rs` already treats the AST's own token positions as opaque
-/// (gnata-0mb.2); this is the same rule.
-///
-/// Only the four token kinds whose text can *contain* a `/`, `*`, quote or
-/// backtick are collected, and each is re-lexed from its node's position so
-/// the extent is the lexer's rather than a guess. All four begin with a
-/// byte the lexer reads the same way in either context, so lexing them in
-/// prefix position is exact — which is what makes the `Regex` span, the one
-/// that hinges on a leading `/`, correct.
-fn token_spans(src: &str, arena: &AstArena) -> Vec<(usize, usize)> {
-    let mut lexer = crate::lexer::Lexer::new(src);
-    let mut spans = Vec::new();
-    for node in arena.nodes() {
-        let pos = match node {
-            Expr::Name { pos, .. }
-            | Expr::StringLit { pos, .. }
-            | Expr::Variable { pos, .. }
-            | Expr::Regex { pos, .. } => *pos,
-            _ => continue,
-        };
-        lexer.seek(pos);
-        // A node whose position is not a token start — there is none today —
-        // contributes nothing rather than a span covering the wrong bytes.
-        if matches!(lexer.next(false), Ok(tok) if tok.pos == pos) {
-            spans.push((pos, lexer.offset()));
-        }
-    }
-    spans.sort_unstable();
-    spans
-}
-
-/// Extract all block comments from source with their positions, skipping
-/// the token spans from [`token_spans`].
-///
-/// The scan walks token by token, so every position it tests is a token
-/// *start* — which is what makes the quote test sound. A quote only opens a
-/// string literal there; anywhere else it is ordinary identifier text, since
-/// [`crate::lexer::is_stop_char`] (the lexer's only name boundary) does not
-/// stop a run at `'`, `"` or `` ` ``. Testing the quote without that
-/// distinction read `$'…'` as a quoted name and lifted the `/*` inside it
-/// out as a comment, or — the other way round — swallowed a later real
-/// comment into a "string" that was really the tail of a `$name`
-/// (jsntrs-5xh). Stepping over the whole run instead cannot hide a comment:
-/// `/` and `*` are both stop characters, so no run contains `/*`.
-///
-/// This is a byte-level scan, so char-boundary safety is a precondition of
-/// every slice below. Each delimiter it looks for (`/`, `*`, `"`, `'`) is
-/// ASCII and every byte of a multi-byte UTF-8 character is `>= 0x80`, so a
-/// matched delimiter is always at a char boundary — with one exception: a
-/// comment that is never closed ends wherever the source ran out, which may
-/// be mid-character. Slicing that range panicked on input as small as
-/// `/*€` (jsntrs-ecq.2), so an unterminated comment ends the scan instead.
-/// Nothing is lost by dropping it: the lexer rejects an unclosed `/*` with
-/// S0106, so `format` has already returned that error.
-fn extract_comments(src: &str, spans: &[(usize, usize)]) -> Vec<Comment> {
-    let bytes = src.as_bytes();
-    let mut comments = Vec::new();
-    let mut i = 0;
-    let mut span = 0;
-    while i + 1 < bytes.len() {
-        // Step over any token covering this position. Spans are sorted by
-        // start, and `i` only ever moves forward, so one cursor suffices.
-        while span < spans.len() && spans[span].1 <= i {
-            span += 1;
-        }
-        if span < spans.len() && spans[span].0 <= i {
-            i = spans[span].1;
-            continue;
-        }
-        if bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            let start = i;
-            i += 2;
-            let mut closed = false;
-            while i + 1 < bytes.len() {
-                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                    i += 2;
-                    closed = true;
-                    break;
-                }
-                i += 1;
-            }
-            if !closed {
-                // `i` may be mid-character; never slice with it. The caller
-                // surfaces the lexer's S0106 for this source.
-                return comments;
-            }
-            comments.push(Comment {
-                text: src[start..i].to_string(),
-                pos: start,
-            });
-        } else if bytes[i] == b'"' || bytes[i] == b'\'' {
-            // A quote *at a token start* opens a string literal. Belt and
-            // braces: such a literal always has a `StringLit` span, but
-            // skipping it here too costs nothing.
-            let quote = bytes[i];
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == quote {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-        } else if !crate::lexer::is_stop_char(bytes[i]) {
-            // A name, `$variable` or number token: opaque up to the next
-            // stop character, quotes and backticks included. Every stop
-            // character is ASCII, so the run also ends on a char boundary.
-            while i < bytes.len() && !crate::lexer::is_stop_char(bytes[i]) {
-                i += 1;
-            }
-        } else {
-            i += 1;
-        }
-    }
-    comments
-}
-
 /// Format a JSONata expression string.
+/// Template delimiters and literal text retain their original spelling.
 ///
 /// # Errors
 /// Returns `JsonataError` if the expression fails to parse, or if it holds a
-/// field name that has no JSONata spelling (see [`name_spelling`]) — emitting
+/// field name that has no JSONata spelling — emitting
 /// text that does not parse back would be worse than reporting it.
 pub fn format(expr: &str) -> Result<String, JsonataError> {
-    // Parse first: the comment scan needs the AST's token positions, and a
-    // source the lexer rejects has no comments worth recovering anyway.
-    let (mut arena, root) = Parser::parse(expr)?;
-    let root = process_ast(&mut arena, root)?;
-    let comments = extract_comments(expr, &token_spans(expr, &arena));
-    let mut f = Formatter::new(&arena, &comments);
+    let mut parsed = Parser::parse_with_comments(expr)?;
+    let root = process_ast(&mut parsed.arena, parsed.root)?;
+    let mut f = Formatter::new(&parsed.arena, expr, &parsed.comments);
     f.emit(root, 0);
     f.emit_trailing_comments();
     match f.error {
@@ -191,8 +56,9 @@ pub fn format(expr: &str) -> Result<String, JsonataError> {
 
 struct Formatter<'a> {
     arena: &'a AstArena,
-    comments: &'a [Comment],
-    comment_idx: usize, // next comment to emit
+    source: &'a str,
+    comments: &'a SourceComments,
+    pending_comments: &'a [std::ops::Range<usize>],
     out: String,
     /// First unwritable construct met while walking, if any: `emit` cannot
     /// fail mid-walk, so the failure travels here and `format` returns it
@@ -201,11 +67,12 @@ struct Formatter<'a> {
 }
 
 impl<'a> Formatter<'a> {
-    fn new(arena: &'a AstArena, comments: &'a [Comment]) -> Self {
+    fn new(arena: &'a AstArena, source: &'a str, comments: &'a SourceComments) -> Self {
         Self {
             arena,
+            source,
             comments,
-            comment_idx: 0,
+            pending_comments: &comments.root,
             out: String::new(),
             error: None,
         }
@@ -220,29 +87,29 @@ impl<'a> Formatter<'a> {
     /// Emit any comments whose source position is before `pos`.
     /// Comments always go on their own line.
     fn emit_comments_before(&mut self, pos: usize, depth: usize) {
-        while self.comment_idx < self.comments.len() && self.comments[self.comment_idx].pos < pos {
-            let comment = &self.comments[self.comment_idx];
+        while let Some((comment, rest)) = self.pending_comments.split_first() {
+            if comment.start >= pos {
+                break;
+            }
             // Ensure we're on a new line
             if !self.out.is_empty() && !self.out.ends_with('\n') {
                 self.out.push('\n');
             }
             self.indent(depth);
-            self.out.push_str(&comment.text);
+            self.out.push_str(&self.source[comment.clone()]);
             self.out.push('\n');
             self.indent(depth);
-            self.comment_idx += 1;
+            self.pending_comments = rest;
         }
     }
 
     /// Emit any remaining comments that haven't been placed yet.
     fn emit_trailing_comments(&mut self) {
-        while self.comment_idx < self.comments.len() {
-            let comment = &self.comments[self.comment_idx];
+        for comment in self.pending_comments {
             if !self.out.is_empty() && !self.out.ends_with('\n') {
                 self.out.push('\n');
             }
-            self.out.push_str(&comment.text);
-            self.comment_idx += 1;
+            self.out.push_str(&self.source[comment.clone()]);
         }
     }
 
@@ -264,6 +131,7 @@ impl<'a> Formatter<'a> {
     /// | `Binary`    | ✓          | ✓     | ✓     | ✓     |
     /// | `Unary`     | ✓          | –     | –     | ✓     |
     /// | `Block`     | ✓          | ✓     | ✓     | –     |
+    /// | `Template`  | ✓          | ✓     | ✓     | –     |
     /// | `Function`  | ✓          | –     | –     | ✓     |
     /// | `Sort`      | ✓          | ✓     | ✓     | –     |
     /// | `Path`      | (derived)  | –     | –     | ✓     |
@@ -324,10 +192,10 @@ impl<'a> Formatter<'a> {
         if id.is_empty() {
             return;
         }
-        let expr = self.arena.get(id).clone();
+        let expr = self.arena.get(id);
         // Emit comments that appear before this node in the source
         self.emit_comments_before(expr.pos(), depth);
-        match expr {
+        match *expr {
             Expr::Name {
                 ref value,
                 ref group,
@@ -347,6 +215,20 @@ impl<'a> Formatter<'a> {
                 self.out.push('"');
                 self.out.push_str(&escape_string(value));
                 self.out.push('"');
+            }
+            Expr::Template {
+                ref parts,
+                pos,
+                end,
+                keep_array,
+                ref focus,
+                ref index,
+            } => {
+                self.emit_template(parts, pos, end, depth);
+                if keep_array {
+                    self.out.push_str("[]");
+                }
+                self.emit_bindings(focus.as_deref(), index.as_deref());
             }
             Expr::NumberLit { ref raw, .. } => {
                 self.out.push_str(raw);
@@ -556,7 +438,12 @@ impl<'a> Formatter<'a> {
                     } else {
                         self.out.push('<');
                     }
+                    let start = self.out.len();
                     self.emit(term.expression, depth);
+                    // Keep an ascending marker from joining a template opener.
+                    if !term.descending && self.out[start..].starts_with("<<") {
+                        self.out.insert(start, ' ');
+                    }
                 }
                 self.out.push(')');
                 if keep_array {
@@ -574,16 +461,45 @@ impl<'a> Formatter<'a> {
         }
     }
 
+    fn emit_template(&mut self, parts: &[TemplatePart], pos: usize, end: usize, depth: usize) {
+        self.out
+            .push_str(&self.source[pos..pos + TEMPLATE_DELIMITER_LEN]);
+        for part in parts {
+            match part {
+                TemplatePart::Text { source, .. } => {
+                    self.out.push_str(&self.source[source.clone()]);
+                }
+                TemplatePart::Expr { node, source } => {
+                    self.out.push('{');
+                    // Parent AST positions can follow an entire template.
+                    // Give each interpolation its own comment cursor.
+                    let comments = self
+                        .comments
+                        .interpolations
+                        .get(&source.start)
+                        .map_or(&[][..], Vec::as_slice);
+                    let outer_comments = std::mem::replace(&mut self.pending_comments, comments);
+                    self.emit(*node, depth);
+                    self.emit_comments_before(source.end - 1, depth);
+                    self.pending_comments = outer_comments;
+                    self.out.push('}');
+                }
+            }
+        }
+        self.out
+            .push_str(&self.source[end - TEMPLATE_DELIMITER_LEN..end]);
+    }
+
     /// Render a subtree into a scratch string, advancing this formatter's
     /// comment cursor. The result is used for BOTH width measurement and
     /// emission — formatting each subtree exactly once. (Measuring with a
     /// throwaway render and then emitting again was exponential in
     /// nested-ternary depth: ~40 ternaries hung the public `format()`.)
     fn render(&mut self, id: NodeId, depth: usize) -> String {
-        let mut f = Formatter::new(self.arena, self.comments);
-        f.comment_idx = self.comment_idx;
+        let mut f = Formatter::new(self.arena, self.source, self.comments);
+        f.pending_comments = self.pending_comments;
         f.emit(id, depth);
-        self.comment_idx = f.comment_idx;
+        self.pending_comments = f.pending_comments;
         if self.error.is_none() {
             self.error = f.error;
         }
@@ -608,21 +524,8 @@ impl<'a> Formatter<'a> {
         }
     }
 
-    /// Emit the steps of a path, then its group-by.
-    ///
-    /// The group normally goes last: `process_ast` hoists a group written
-    /// mid-chain onto the path itself (`a.b{"k": $}.c` → `a.b.c{"k": $}`),
-    /// exactly as jsonata-js does, and that hoisted form is the canonical
-    /// spelling — pinned by the `rust-path-group-hoist` conformance group.
-    ///
-    /// One step kind cannot be followed by a bare `.` though. A `-` parses
-    /// its operand at binding power 70, below the dot's 75, so a re-read of
-    /// `2.a.--b.c` folds the tail into the operand (`--(b.c)`) and yields a
-    /// *shorter* path than the one being printed. Such a step exists only
-    /// because something at binding power ≤ 70 ended the operand in the
-    /// source, and inside a dot chain the only such token is the group's
-    /// `{` — so writing the group directly after that step both restores the
-    /// terminator and keeps the group on the same node (jsntrs-ecq.9).
+    /// Emit the steps of a path, then its final group. A grouped prefix
+    /// appears in a nested step, so its group stays before the next dot.
     ///
     /// The joining `.` itself is padded where the steps around it would
     /// otherwise weld it into a number (see [`dot_needs_padding`]) — decided
@@ -630,20 +533,23 @@ impl<'a> Formatter<'a> {
     /// its printed text; on the broken-line layout the newline and indent
     /// already separate them.
     fn emit_path(&mut self, steps: &[NodeId], group: Option<&GroupExpr>, depth: usize) {
-        let anchor = self.group_anchor(steps, group);
-        let emit_step = |f: &mut Self, i: usize, step: NodeId, depth: usize| {
-            f.emit(step, depth);
-            if anchor == Some(i) {
-                f.emit_group(group, depth);
-            }
-        };
+        #[cfg(not(target_arch = "wasm32"))]
+        if group.is_some() {
+            return stacker::maybe_grow(crate::STACK_RED_ZONE, crate::STACK_GROW_SIZE, || {
+                self.emit_path_inner(steps, group, depth);
+            });
+        }
+        self.emit_path_inner(steps, group, depth);
+    }
+
+    fn emit_path_inner(&mut self, steps: &[NodeId], group: Option<&GroupExpr>, depth: usize) {
         if steps.len() > BREAK_THRESHOLD {
-            emit_step(self, 0, steps[0], depth);
-            for (i, &step) in steps.iter().enumerate().skip(1) {
+            self.emit(steps[0], depth);
+            for &step in &steps[1..] {
                 self.out.push('\n');
                 self.indent(depth + 1);
                 self.out.push('.');
-                emit_step(self, i, step, depth + 1);
+                self.emit(step, depth + 1);
             }
         } else {
             for (i, &step) in steps.iter().enumerate() {
@@ -656,77 +562,15 @@ impl<'a> Formatter<'a> {
                     self.out.push('.');
                     (at, prev)
                 });
-                emit_step(self, i, step, depth);
-                // The group written after the previous step (if any) ends in
-                // `}`, which no `.` can be absorbed into.
+                self.emit(step, depth);
                 if let Some((at, prev)) = dot
-                    && anchor != Some(prev)
                     && dot_needs_padding(self.arena, steps[prev], &self.out[at + 1..])
                 {
                     self.out.replace_range(at..=at, " . ");
                 }
             }
         }
-        if anchor.is_none() {
-            self.emit_group(group, depth);
-        }
-    }
-
-    /// The step index the path's group must follow, or `None` for the
-    /// default "after the last step" placement (see [`Formatter::emit_path`]).
-    ///
-    /// Records an error when a step needs a terminator that no group can
-    /// supply. That is unreachable today — every dot-absorbing step comes
-    /// from a `{…}` in the chain, and a chain carries at most one (S0210) —
-    /// but reporting beats printing a shorter path.
-    fn group_anchor(&mut self, steps: &[NodeId], group: Option<&GroupExpr>) -> Option<usize> {
-        let last = steps.len().checked_sub(1)?;
-        let mut anchor = None;
-        for (i, &step) in steps.iter().enumerate().take(last) {
-            if !self.step_absorbs_dot(step) {
-                continue;
-            }
-            if group.is_none() || anchor.is_some() {
-                if self.error.is_none() {
-                    self.error = Some(JsonataError::new(
-                        "S0210",
-                        "path step has no JSONata spelling: a negated step needs a \
-                         following group expression to end it",
-                    ));
-                }
-                return anchor;
-            }
-            anchor = Some(i);
-        }
-        anchor
-    }
-
-    /// True when re-reading this step followed by `.` would swallow the
-    /// rest of the path into the step. Only a leading `-` does: it parses
-    /// its operand at binding power 70, below the dot's 75, unless the
-    /// step's own `{…}` group already ends it.
-    ///
-    /// Both spellings of a leading `-` count. A `-` in front of a number
-    /// literal is *folded into the literal* — jsonata 2.2.2 `processAST`,
-    /// case `unary`: `if (expr.value === '-' && result.expression.type ===
-    /// 'number') { result = result.expression; result.value =
-    /// -result.value; }`, which jsntrs mirrors in `Parser::nud` — so the
-    /// step is an `Expr::NumberLit` whose text still begins with `-` and
-    /// still absorbs the dot. Missing that half printed `0.-0{0:0}.0.a` as
-    /// `0\n  .-0\n  .0\n  .a{0: 0}`, which re-reads as the two-step
-    /// `0.-(0.0.a{0: 0})` (jsntrs-qhh). A `NumberLit` never carries a group
-    /// of its own — `set_group` wraps such a node in `Grouped` — so, unlike
-    /// `Unary`, there is no self-terminating form to exempt.
-    fn step_absorbs_dot(&self, step: NodeId) -> bool {
-        match self.arena.try_get(step) {
-            Some(Expr::Unary {
-                op: UnaryOp::Negate,
-                group: None,
-                ..
-            }) => true,
-            Some(Expr::NumberLit { raw, .. }) => raw.starts_with('-'),
-            _ => false,
-        }
+        self.emit_group(group, depth);
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -1142,6 +986,49 @@ mod tests {
         assert_eq!(fmt(r#""hello \"world\"""#), r#""hello \"world\"""#);
         assert_eq!(fmt(r#""line\nbreak""#), r#""line\nbreak""#);
         assert_eq!(fmt(r#""tab\there""#), r#""tab\there""#);
+    }
+
+    #[test]
+    fn templates_preserve_literal_spelling_while_formatting_expressions() {
+        let source = "«é  /* literal */\r\n  \\{x\\} << >> {1+2}  » & <<«𐐀» \\>> {4/2}>>";
+        let formatted = fmt(source);
+        assert_eq!(
+            formatted,
+            "«é  /* literal */\r\n  \\{x\\} << >> {1 + 2}  » & <<«𐐀» \\>> {4 / 2}>>"
+        );
+        assert_eq!(fmt(&formatted), formatted);
+        let evaluate = |expression| {
+            crate::Expression::compile(expression)
+                .unwrap()
+                .evaluate("null")
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(evaluate(&formatted), evaluate(source));
+    }
+
+    #[test]
+    fn comments_stay_in_their_template_interpolation() {
+        let source = r#"«{<<n {1+2 /* inner */}>> & "!" /* outer */} { /* empty */ }» & "tail""#;
+        let formatted = fmt(source);
+        assert_eq!(
+            formatted,
+            "«{<<n {1 + 2\n/* inner */\n}>> & \"!\"\n/* outer */\n} {\n/* empty */\n}» & \"tail\""
+        );
+        assert_eq!(fmt(&formatted), formatted);
+    }
+
+    #[test]
+    fn ascending_sort_marker_stays_distinct_from_template_delimiter() {
+        for source in ["rows^(<<{x}>>).x", "rows^(< <<{x}>>).x"] {
+            let formatted = fmt(source);
+            assert_eq!(formatted, "rows^(< <<{x}>>).x");
+            let result = crate::Expression::compile(&formatted)
+                .unwrap()
+                .evaluate(r#"{"rows":[{"x":2},{"x":1}]}"#)
+                .unwrap();
+            assert_eq!(result.to_string(), "[1,2]");
+        }
     }
 
     /// The lexer appends a synthetic `g` to every regex's flags and then
@@ -1808,7 +1695,7 @@ mod tests {
         assert_eq!(result, r#""/* not a comment */""#);
     }
 
-    /// `extract_comments` scans raw bytes; an unterminated `/*` used to leave
+    /// A separate comment scan used to leave
     /// the cursor mid-character and panic when slicing the comment text out
     /// (jsntrs-ecq.2). The lexer's S0106 must surface instead.
     #[test]
@@ -2207,6 +2094,10 @@ mod tests {
             ("(a)[]", "[]"),
             ("(a)@$v", "@$v"),
             ("(a)#$i", "#$i"),
+            // Template: keep_array, focus, index.
+            ("[1].«item {$}»[]", "[]"),
+            ("[1].<<item {$}>>@$v.$v", "@$v"),
+            ("[1].<<item {$}>>#$i.$i", "#$i"),
             // Function: keep_array and group.
             ("$f()[]", "[]"),
             (r#"$f(){"k": $}"#, r#"{"k": $}"#),
@@ -2246,6 +2137,7 @@ mod tests {
             (r#"[1, 2][]{"k": $}"#, r#"{"k":[1,2]}"#),
             ("a[0][]", r#"[{"b":3}]"#),
             ("a[0][].b", "[3]"),
+            ("[1].«item {$}»[]", r#"["item 1"]"#),
             ("a.b[]", "[3,4]"),
             ("d^(<p)[]", r#"[{"p":1},{"p":2}]"#),
         ];
@@ -2343,10 +2235,8 @@ mod tests {
     /// the parser drops each decoration into its own slot and keeps no
     /// record of which came first, so `a#$i@$v` and `a@$v#$i` are one node
     /// and `format` prints the one spelling both of them mean. Choosing a
-    /// canonical spelling is what a formatter is for — it already hoists a
-    /// path group and re-spaces every operator — and there is no meaning
-    /// here to canonicalize away: both spellings of each pair answer the
-    /// same, in jsntrs and in jsonata 2.2.2 (checked 2026-08-15). The
+    /// canonical spelling preserves meaning: each pair answers the same in
+    /// jsntrs and in jsonata 2.2.2 (checked 2026-08-15). The
     /// documentation says nothing about the order of two bindings on one
     /// step; the order chosen is the one it writes, saying of `@` that "It
     /// can only be used directly following a map stage, not a filter or
@@ -2391,7 +2281,7 @@ mod tests {
     /// group goes back where it ends the operand (jsntrs-ecq.9).
     #[test]
     fn path_group_ends_a_negated_step() {
-        assert_eq!(fmt("2.a.--b{}.c@$v"), "2\n  .a\n  .--b{}\n  .c@$v");
+        assert_eq!(fmt("2.a.--b{}.c@$v"), "2.a.--b{}.c@$v");
         assert_eq!(fmt("-a{}.--b{}.c"), "-a{}.--b{}.c");
         // A negated step with its own group already ends itself, and the
         // path group keeps the canonical trailing position.
@@ -2409,6 +2299,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn grouping_and_following_paths_round_trip() {
+        let data = r#"{"a":{"b":{"c":7}}}"#;
+        for (source, expected) in [
+            (r#"a.b{"k":$}.k{"j":c}.j"#, "7"),
+            (
+                r#"a.b@$v#$i{"k":$v.c,"i":$i}.{"k":k,"i":i,"leak":[$v,$i]}"#,
+                r#"{"k":7,"i":0,"leak":[]}"#,
+            ),
+        ] {
+            let formatted = fmt(source);
+            assert_eq!(fmt(&formatted), formatted);
+            for expression in [source, &formatted] {
+                let actual = crate::Expression::compile(expression)
+                    .unwrap()
+                    .evaluate(data)
+                    .unwrap();
+                assert_eq!(actual.to_string(), expected, "{expression}");
+            }
+        }
+    }
+
     /// The other spelling of a leading `-`: in front of a number literal it
     /// is folded *into* the literal (jsonata 2.2.2 `processAST`, case
     /// `unary`), so the step is a `NumberLit` whose text still starts with
@@ -2419,15 +2331,13 @@ mod tests {
     /// layout flipped between passes as well (jsntrs-qhh).
     #[test]
     fn path_group_ends_a_negative_number_step() {
-        assert_eq!(fmt("0.-0{0:0}.0.a"), "0\n  .-0{0: 0}\n  .0\n  .a");
+        assert_eq!(fmt("0.-0{0:0}.0.a"), "0.-0{0: 0}.0.a");
         assert_eq!(fmt("0.-0{0:0}.a"), "0.-0{0: 0}.a");
         assert_eq!(fmt("a.-0{0:0}.b"), "a.-0{0: 0}.b");
-        assert_eq!(fmt("0.-1e2{0:0}.a.b"), "0\n  .-1e2{0: 0}\n  .a\n  .b");
+        assert_eq!(fmt("0.-1e2{0:0}.a.b"), "0.-1e2{0: 0}.a.b");
         assert_eq!(fmt("0.-0{}.a"), "0.-0{}.a");
-        // Two folds cancel, leaving a positive literal that ends itself —
-        // the group goes back to the canonical trailing position, and the
-        // joining `.` still needs its padding (jsntrs-ecq.11).
-        assert_eq!(fmt("0.--0{0:0}.a"), "0 . 0.a{0: 0}");
+        // Two folds cancel and the dot joining two numbers needs padding.
+        assert_eq!(fmt("0.--0{0:0}.a"), "0 . 0{0: 0}.a");
         // A negative literal as the *last* step needs no terminator.
         assert_eq!(fmt("0 . -1"), "0.-1");
         assert_eq!(fmt("0.-0{0: 0}.-1"), "0.-0{0: 0}.-1");
@@ -2454,13 +2364,18 @@ mod tests {
     /// pre-fix output collapsed four steps into two.
     #[test]
     fn negated_number_step_keeps_the_step_count() {
+        fn count_steps(arena: &AstArena, id: NodeId) -> usize {
+            match arena.get(id) {
+                Expr::Path { steps, .. } => {
+                    steps.iter().map(|&step| count_steps(arena, step)).sum()
+                }
+                _ => 1,
+            }
+        }
         let steps = |src: &str| {
             let (mut arena, root) = Parser::parse(src).expect("parse");
             let root = process_ast(&mut arena, root).expect("process");
-            match arena.get(root) {
-                Expr::Path { steps, .. } => steps.len(),
-                other => panic!("not a path: {other:?}"),
-            }
+            count_steps(&arena, root)
         };
         for src in ["0.-0{0:0}.0.a", "0.-0{0:0}.a", "0.-1e2{0:0}.a.b"] {
             assert_eq!(
@@ -2548,11 +2463,9 @@ mod tests {
         assert_eq!(fmt("0.[2..3]"), "0.[2..3]");
         assert_eq!(fmt("0 . 2^(<a)"), "0 . 2^(<a)");
         assert_eq!(fmt(r#"0 . 2{"k": $}"#), r#"0 . 2{"k": $}"#);
-        // The group hoisted to the end of the path leaves the `.` in front
-        // of `2[0]` to be padded like any other.
-        assert_eq!(fmt("0 . 0{} . 2[0]"), "0 . 0 . 2[0]{}");
-        // …and a group written *on* the previous step already ends it with
-        // `}`, which no `.` can be absorbed into.
+        // A group ends the previous step with `}`, so the joining dot can
+        // sit against the leading digit of the following step.
+        assert_eq!(fmt("0 . 0{} . 2[0]"), "0 . 0{}.2[0]");
         assert_eq!(fmt("0.-0{0:0}.2[0]"), "0.-0{0: 0}.2[0]");
         for src in [
             "1e2.2@$w.2[0]",

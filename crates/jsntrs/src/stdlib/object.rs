@@ -1,5 +1,6 @@
 //! Object functions: $keys, $values, $spread, $merge, $lookup, $error.
 
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use crate::error::{JsonataError, JsonataResult};
@@ -33,17 +34,16 @@ pub fn fn_keys(args: &[Value], _focus: &Value) -> JsonataResult {
             Ok(sequence_of(keys))
         }
         Value::Array(arr) => {
-            // Collect all keys from array of objects.
-            let mut all_keys = Vec::new();
-            for item in arr.iter() {
-                if let Value::Object(obj) = item {
-                    for k in obj.keys() {
-                        if !all_keys
-                            .iter()
-                            .any(|existing: &Value| matches!(existing, Value::String(s) if s.as_str() == k.as_str()))
-                        {
-                            all_keys.push(Value::String(compact_str::CompactString::from(k.as_str())));
-                        }
+            // Most rows repeat the same few keys. Cap the initial allocation
+            // since the row count can be much larger than the key count.
+            let capacity = arr.len().min(8);
+            let mut seen =
+                HashSet::with_capacity_and_hasher(capacity, foldhash::fast::RandomState::default());
+            let mut all_keys = Vec::with_capacity(capacity);
+            for obj in arr.iter().filter_map(Value::as_object) {
+                for key in obj.keys() {
+                    if seen.insert(key) {
+                        all_keys.push(Value::String(key.clone()));
                     }
                 }
             }

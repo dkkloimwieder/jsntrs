@@ -11,53 +11,28 @@
 //     payload size. Large payloads are expected to be probe-gated by the
 //     orchestrator's --probe-budget rather than run at full iteration count.
 
+#[path = "../../args.rs"]
+mod args;
+
+use args::Args;
 use bumpalo::Bump;
 use jsonata_rs::JsonAta;
+use std::process::ExitCode;
 
-fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    let mut expr_str = "";
-    let mut data_str = String::from("{}");
-    let mut n: u64 = 1;
+fn main() -> ExitCode {
+    args::run(benchmark)
+}
 
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-expr" => {
-                expr_str = &args[i + 1];
-                i += 2;
-            }
-            "-data" => {
-                data_str = args[i + 1].clone();
-                i += 2;
-            }
-            "-datafile" => {
-                data_str = std::fs::read_to_string(&args[i + 1]).expect("read file failed");
-                i += 2;
-            }
-            "-n" => {
-                n = args[i + 1].parse().expect("invalid -n");
-                i += 2;
-            }
-            _ => {
-                i += 1;
-            }
-        }
-    }
-
-    if expr_str.is_empty() {
-        eprintln!("usage: jsonata-rs-bench -expr EXPR [-data JSON | -datafile FILE] [-n ITERS]");
-        std::process::exit(1);
-    }
-
+fn benchmark(args: &Args) -> Result<(), String> {
     let arena = Bump::new();
-    let jsonata = JsonAta::new(expr_str, &arena).expect("parse failed");
+    let jsonata =
+        JsonAta::new(&args.expr, &arena).map_err(|error| format!("parse failed: {error}"))?;
 
     let mut out = String::new();
-    for _ in 0..n {
+    for _ in 0..args.iterations {
         let result = jsonata
-            .evaluate(Some(&data_str), None)
-            .expect("eval failed");
+            .evaluate(Some(&args.data), None)
+            .map_err(|error| format!("eval failed: {error}"))?;
         if !result.is_undefined() {
             out = result.serialize(false);
         }
@@ -66,4 +41,5 @@ fn main() {
     if !out.is_empty() {
         println!("{out}");
     }
+    Ok(())
 }

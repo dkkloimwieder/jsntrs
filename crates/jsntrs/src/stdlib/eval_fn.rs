@@ -1,6 +1,7 @@
 //! $eval function: dynamically evaluate JSONata expression strings.
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::error::{JsonataError, JsonataResult};
 use crate::evaluator::Environment;
@@ -59,8 +60,8 @@ pub fn fn_eval(
         // Only a child scope — the parent chain already provides the stdlib,
         // and re-registering here would shadow user overrides (Go creates a
         // bare child environment too).
-        let child_env = Rc::new(Environment::new_child(Rc::clone(env)));
-        crate::evaluator::eval(&arena, root, ctx, &child_env).map_err(|e| {
+        let child_env = Rc::new(env.subscope());
+        crate::evaluator::eval_nested(&Arc::new(arena), root, ctx, &child_env).map_err(|e| {
             JsonataError::new(
                 "D3121",
                 format!("unable to evaluate expression: {}", e.message),
@@ -99,5 +100,39 @@ mod tests {
             .evaluate_with_custom_funcs("{}", &[("uppercase".into(), shout)])
             .unwrap();
         assert_eq!(result, Value::String("overridden".into()));
+    }
+
+    #[test]
+    fn eval_invokes_outer_lambda_in_its_defining_arena() {
+        let expr = Expression::compile(
+            "($factor := 2; $double := function($n){$n * $factor}; $eval('$double(21)'))",
+        )
+        .unwrap();
+        assert_eq!(expr.evaluate("{}").unwrap(), Value::Number(42.0));
+    }
+
+    #[test]
+    fn eval_returns_callable_lambdas() {
+        for src in [
+            "$eval('($offset := 2; function($n){$n + $offset})')(40)",
+            "(function($f){$f(21)})($eval('function($n){$n * 2}'))",
+            "$map([21], $eval('function($n){$n * 2}'))",
+            r#"$map([{"n": 42}], $eval('function($row){$row.n}'))"#,
+            r#"$map([{"n": -42}], $eval('function($row){$abs($row.n)}'))"#,
+        ] {
+            let expr = Expression::compile(src).unwrap();
+            assert_eq!(expr.evaluate("{}").unwrap(), Value::Number(42.0), "{src}");
+        }
+    }
+
+    #[test]
+    fn eval_returns_callable_transforms() {
+        let expr = Expression::compile(
+            r#"($label := "changed";
+                $eval('|item|{"label": $label}|')({"item": {"label": "old"}}))"#,
+        )
+        .unwrap();
+        let expected = Value::from_json_str(r#"{"item":{"label":"changed"}}"#).unwrap();
+        assert_eq!(expr.evaluate("{}").unwrap(), expected);
     }
 }

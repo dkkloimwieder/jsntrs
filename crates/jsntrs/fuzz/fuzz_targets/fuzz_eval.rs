@@ -1,7 +1,7 @@
 #![no_main]
 
-use jsntrs::{ObjectMap, Value};
 use jsntrs::Expression;
+use jsntrs::{ObjectMap, Value};
 use libfuzzer_sys::fuzz_target;
 use std::rc::Rc;
 
@@ -60,13 +60,33 @@ thread_local! {
     static DATASETS: Vec<Value> = build_datasets();
 }
 
+fn assert_public_value(value: &Value, source: &str) {
+    match value {
+        Value::Array(items) => {
+            for item in items.iter() {
+                assert_public_value(item, source);
+            }
+        }
+        Value::Object(fields) => {
+            for field in fields.values() {
+                assert_public_value(field, source);
+            }
+        }
+        Value::Undefined | Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+        value if value.is_function() => {}
+        other => panic!("{source:?} returned an internal value: {other:?}"),
+    }
+}
+
 fuzz_target!(|data: &[u8]| {
     if let Ok(s) = std::str::from_utf8(data) {
         // Compile + evaluate should never panic on any input.
         if let Ok(expr) = Expression::compile(s) {
             DATASETS.with(|datasets| {
                 for dataset in datasets {
-                    let _ = expr.evaluate_value(dataset);
+                    if let Ok(value) = expr.evaluate_value(dataset) {
+                        assert_public_value(&value, s);
+                    }
                 }
             });
         }

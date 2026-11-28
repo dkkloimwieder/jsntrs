@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use crate::error::{JsonataError, JsonataResult};
-use crate::evaluator::{Environment, FunctionValue, call_function};
+use crate::evaluator::{Environment, FunctionValue, Lambda, call_function};
 use crate::parser::AstArena;
 use crate::value::{Sequence, Value};
 
@@ -35,25 +35,37 @@ fn embed_callback_result(value: Value) -> Value {
     }
 }
 
-/// Try to analyze a FunctionValue into a SimpleLambda for fast dispatch.
-fn try_fast_lambda(func: &FunctionValue, arena: &AstArena) -> Option<SimpleLambda> {
-    if crate::fast_path::testing::fast_paths_disabled() {
+fn liftable_lambda(func: &FunctionValue) -> Option<&Lambda> {
+    let FunctionValue::Lambda(lambda) = func.unrooted() else {
+        return None;
+    };
+    // Typed callbacks need normal argument validation and coercion. Duplicate
+    // names also need normal binding, where the last parameter wins.
+    if crate::fast_path::testing::fast_paths_disabled()
+        || lambda.signature.is_some()
+        || lambda
+            .params
+            .iter()
+            .enumerate()
+            .any(|(index, name)| lambda.params[..index].contains(name))
+    {
         return None;
     }
-    if let FunctionValue::Lambda(lambda) = func {
-        // A typed lambda (function($x)<n:n>{...}) needs the general call
-        // path for signature validation/coercion (T0410, array coercion).
-        if lambda.signature.is_some() {
-            return None;
-        }
-        let lifted = analyze_lambda(&lambda.params, lambda.body, arena);
-        if lifted.is_some() {
-            crate::fast_path::testing::record_hit();
-        }
-        lifted
-    } else {
-        None
+    Some(lambda)
+}
+
+/// Analyze a callback body using the AST in which it was defined.
+fn try_fast_lambda(func: &FunctionValue, env: &Environment) -> Option<SimpleLambda> {
+    let lambda = liftable_lambda(func)?;
+    let (arena, body) = lambda.body_ast();
+    let lifted = analyze_lambda(&lambda.params, body, arena)?;
+    if let SimpleLambda::ConcatTemplate { pieces } = &lifted
+        && !hof_fast::concat_builtins_in_scope(pieces, lambda, lambda.closure_env(env)?.as_ref())
+    {
+        return None;
     }
+    crate::fast_path::testing::record_hit();
+    Some(lifted)
 }
 
 /// Build HOF callback args trimmed to the callee's declared arity.
@@ -69,7 +81,7 @@ fn hof_args(
     second: impl FnOnce() -> Value,
     third: &Value,
 ) -> Vec<Value> {
-    let arity = match func {
+    let arity = match func.unrooted() {
         FunctionValue::Lambda(lam) => lam.params.len(),
         _ => 1, // builtins get (value) only to avoid arity rejections
     };
@@ -97,7 +109,7 @@ pub fn fn_map(
     let func = args[1].require_function("$map")?;
 
     // Fast path: simple field access — function($v){$v.field}
-    match try_fast_lambda(&func, arena) {
+    match try_fast_lambda(&func, env) {
         Some(SimpleLambda::FieldAccess { field, .. }) => {
             let mut seq = Sequence::new();
             for (i, item) in arr.iter().enumerate() {
@@ -123,19 +135,15 @@ pub fn fn_map(
         _ => {}
     }
 
-    // Lifted dispatch: if the lambda body is a function call with field/const args,
-    // resolve the inner function once and dispatch directly per item. The
-    // callee name resolves in the lambda's closure, not the $map call site —
-    // the general path evaluates the body in a child of the closure.
-    if let FunctionValue::Lambda(ref lambda) = *func
-        && let Some(param) = lambda.params.first()
-        && let Some(mc) =
-            hof_fast::analyze_mapped_call(lambda.body, arena, Some(param), &lambda.closure)
+    // Resolve a callback's single inner call once for the whole map.
+    if let Some(lambda) = liftable_lambda(&func)
+        && let Some(closure) = lambda.closure_env(env)
+        && let Some(mc) = hof_fast::analyze_mapped_lambda_call(lambda, &closure)
     {
         let mut seq = Sequence::new();
         for (i, item) in arr.iter().enumerate() {
             env.poll_cancelled(i)?;
-            let val = hof_fast::exec_mapped_call(&mc, item, &lambda.closure, arena)?;
+            let val = hof_fast::exec_mapped_call(&mc, item, &closure, arena)?;
             if !val.is_undefined() {
                 seq.values.push(embed_callback_result(val));
             }
@@ -172,7 +180,7 @@ pub fn fn_filter(
     let func = args[1].require_function("$filter")?;
 
     // Fast path: field predicate — function($v){$v.field op literal}
-    if let Some(ref fast) = try_fast_lambda(&func, arena) {
+    if let Some(ref fast) = try_fast_lambda(&func, env) {
         match fast {
             SimpleLambda::FieldPredicate {
                 field,
@@ -249,7 +257,7 @@ pub fn fn_reduce(
     let arr = args[0].coerce_to_array();
     let func = args[1].require_function("$reduce")?;
     // Check that the function accepts at least 2 parameters.
-    if let crate::evaluator::functions::FunctionValue::Lambda(lambda) = &*func
+    if let FunctionValue::Lambda(lambda) = func.unrooted()
         && lambda.params.len() < 2
     {
         return Err(JsonataError::new(
@@ -267,7 +275,7 @@ pub fn fn_reduce(
     };
 
     // Fast path: simple reduce — function($prev,$curr){$prev + $curr.field}
-    match try_fast_lambda(&func, arena) {
+    match try_fast_lambda(&func, env) {
         Some(SimpleLambda::ReduceAccum { field, op, .. }) => {
             for (i, item) in arr[start..].iter().enumerate() {
                 env.poll_cancelled(i)?;
@@ -296,7 +304,7 @@ pub fn fn_reduce(
     }
 
     // Determine arity for passing index/array like Go does.
-    let param_count = if let FunctionValue::Lambda(ref lam) = *func {
+    let param_count = if let FunctionValue::Lambda(lam) = func.unrooted() {
         lam.params.len()
     } else {
         2 // default: (acc, item)
@@ -452,7 +460,7 @@ pub fn fn_sort(
     // fn(b, a), truthy → Less, falsy → Equal, errors propagate), only
     // inlining the lambda body instead of dispatching call_function.
     if let Some(func) = &comparator
-        && let Some(SimpleLambda::SortComparator { field, op }) = try_fast_lambda(func, arena)
+        && let Some(SimpleLambda::SortComparator { field, op }) = try_fast_lambda(func, env)
     {
         let arr = crate::try_sort::try_sort_by(arr, |a, b| {
             // fn(b, a) binds $a := b, $b := a, so the body
@@ -572,7 +580,7 @@ pub fn fn_single(
 
     // Fast path: field predicate or compound predicate
     if let Some(f) = &func
-        && let Some(ref fast) = try_fast_lambda(f, arena)
+        && let Some(ref fast) = try_fast_lambda(f, env)
         && let Some(pred) = fast_single_predicate(fast)
     {
         let mut matches = Vec::new();
@@ -658,6 +666,8 @@ fn sift_object(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::evaluator::eval;
     use crate::parser::{Parser, process_ast};
@@ -669,7 +679,7 @@ mod tests {
         let mut env = Environment::new();
         crate::stdlib::register_all(&mut env);
         let env = Rc::new(env);
-        eval(&arena, root, &Value::Undefined, &env).expect("eval failed")
+        eval(&Arc::new(arena), root, &Value::Undefined, &env).expect("eval failed")
     }
 
     fn eval_err(src: &str) -> JsonataError {
@@ -678,7 +688,7 @@ mod tests {
         let mut env = Environment::new();
         crate::stdlib::register_all(&mut env);
         let env = Rc::new(env);
-        match eval(&arena, root, &Value::Undefined, &env) {
+        match eval(&Arc::new(arena), root, &Value::Undefined, &env) {
             Err(e) => e,
             Ok(v) => panic!("expected error, got {v:?}"),
         }

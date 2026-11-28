@@ -37,6 +37,8 @@ cited as evidence rather than run.
 
 Audited under `jsntrs-qr9` (wave 8): every case in this group is derivable from
 F&O or QT3, none of them rests on what an implementation happened to print.
-jsonata-js disagrees with three of them (000-series case003, and QT3's
-`numberformat310` and `numberformat319`) because it extrapolates from the
-greatest common divisor without checking the third condition.
+jsonata-js 2.2.2 disagreed with `case003`, `numberformat310`, and
+`numberformat319`. It extrapolated from the greatest common divisor
+without checking the third condition. The jsonata-js 2.3.0 release
+lists a fix for irregular grouping in short integer parts.
+[jsonata-js 2.3.0 release notes](https://github.com/jsonata-js/jsonata/releases/tag/v2.3.0)

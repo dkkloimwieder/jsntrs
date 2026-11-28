@@ -2,12 +2,20 @@
 name = "jsonata-rs-bench"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.100"
 publish = false
 description = "Benchmark CLI wrapping jsonata-rs (Stedi), driven by bench/run_matrix.sh"
 
 # Standalone package: kept out of the repo workspace so its competitor
 # dependency tree and lockfile stay independent.
 [workspace]
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+
+[[test]]
+name = "cli"
+path = "../cli.rs"
 
 [dependencies]
 # Pinned exactly: the crate self-describes as alpha with unstable interfaces.

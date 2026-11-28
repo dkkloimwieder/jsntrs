@@ -17,15 +17,17 @@ where the two disagree, QT3 says what the picture-string rules mean and
 
 | Directory / file | What | Source |
 |---|---|---|
-| `qt3/` | 253 single-call `fn:format-number` expectations, plus the 16 composite cases held back | W3C QT3 test suite, `fn/format-number.xml` — see `qt3/LICENSE.md` |
+| `qt3/` | 253 single-call `fn:format-number` expectations and 16 excluded cases with reasons | W3C QT3 test suite, `fn/format-number.xml` ([license](qt3/LICENSE.md)) |
 | `formatnumber-pictures.tsv` | 1,600 `$formatNumber` picture/option expressions with the answer another engine gives | jsonata-js 2.2.2 |
 
 `formatnumber-pictures.tsv` replaces an earlier copy of the same corpus
 that had been recorded against jsonata-js ≤ 2.1.0: 189 of its 1,600 lines
 carried a raw JavaScript `TypeError` that 2.1.0 threw and 2.2.2 does not,
 which silently misdirected `$formatNumber` work until it was caught in
-August 2026. Re-record rather than trust a stale copy, and say which
-version produced it.
+August 2026. The current file records 2.2.2 behavior. The 2.3.0 release
+includes more format-number fixes, so record the engine version if you
+collect new comparison data.
+[jsonata-js 2.3.0 release notes](https://github.com/jsonata-js/jsonata/releases/tag/v2.3.0)
 
 Format: tab-separated, `expression <TAB> answer`, where an answer is
 either a JSON literal or `ERR <code> <message>`.

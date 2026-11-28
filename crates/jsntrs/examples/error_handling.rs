@@ -43,7 +43,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => println!("  Unknown error [{}]: {}", e.code, e.message),
     };
 
-    for bad_expr in &["1 + +", r#"$unknown()"#, r#""a" - "b""#] {
+    for bad_expr in &["1 + +", r"$unknown()", r#""a" - "b""#] {
         match Expression::compile(bad_expr).and_then(|e| e.evaluate(r#"{"x": 1}"#)) {
             Err(e) => {
                 print!("  {:20}", format!("{bad_expr:?}"));
@@ -57,38 +57,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // --- Cancellation ---
-
-    println!("\n=== Cancellation ===\n");
-
-    let cancel = Arc::new(AtomicBool::new(false));
-
-    // Pre-cancel before evaluation
-    cancel.store(true, Ordering::Relaxed);
-    let expr = Expression::compile("$sum($map([1,2,3,4,5], function($v){$v * $v}))")?;
-    match expr.evaluate_with_cancel("{}", cancel.clone()) {
-        Err(e) => println!("  Pre-cancelled: [{}] {}", e.code, e.message),
-        Ok(v) => println!("  Result: {}", v.stringify(false)?),
-    }
-
-    // Cancel from another thread during evaluation
-    let cancel = Arc::new(AtomicBool::new(false));
-    let cancel_clone = cancel.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(1));
-        cancel_clone.store(true, Ordering::Relaxed);
-    });
-
-    // Long-running, not endless: uncancelled this exponential recursion stops
-    // with U1001 once the lambda call depth passes DEFAULT_MAX_CALL_DEPTH
-    // (100). Cancellation is what makes it stop *early*.
-    let expr = Expression::compile(
-        r#"( $f := function($n){$n > 0 ? $f($n - 1) + $f($n - 2) : 1}; $f(100) )"#,
-    )?;
-    match expr.evaluate_with_cancel("{}", cancel) {
-        Err(e) => println!("  Thread-cancelled: [{}] {}", e.code, e.message),
-        Ok(v) => println!("  Result: {}", v.stringify(false)?),
-    }
+    demonstrate_cancellation()?;
 
     // --- Undefined vs Null ---
 
@@ -132,7 +101,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for (a, b, expected) in pairs {
         let result = jsntrs::deep_equal(&a, &b);
         let status = if result == expected { "ok" } else { "MISMATCH" };
-        println!("  deep_equal({:?}, {:?}) = {result:5}  ({status})", a, b,);
+        println!("  deep_equal({a:?}, {b:?}) = {result:5}  ({status})");
     }
 
     // --- Type predicates ---
@@ -157,5 +126,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
+    Ok(())
+}
+
+fn demonstrate_cancellation() -> Result<(), JsonataError> {
+    println!("\n=== Cancellation ===\n");
+
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    // Pre-cancel before evaluation
+    cancel.store(true, Ordering::Relaxed);
+    let expr = Expression::compile("$sum($map([1,2,3,4,5], function($v){$v * $v}))")?;
+    match expr.evaluate_with_cancel("{}", cancel) {
+        Err(e) => println!("  Pre-cancelled: [{}] {}", e.code, e.message),
+        Ok(v) => println!("  Result: {}", v.stringify(false)?),
+    }
+
+    // Cancel from another thread during evaluation
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_clone = Arc::clone(&cancel);
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        cancel_clone.store(true, Ordering::Relaxed);
+    });
+
+    // Long-running, not endless: uncancelled this exponential recursion stops
+    // with U1001 once the lambda call depth passes DEFAULT_MAX_CALL_DEPTH
+    // (100). Cancellation is what makes it stop *early*.
+    let expr = Expression::compile(
+        r"( $f := function($n){$n > 0 ? $f($n - 1) + $f($n - 2) : 1}; $f(100) )",
+    )?;
+    match expr.evaluate_with_cancel("{}", cancel) {
+        Err(e) => println!("  Thread-cancelled: [{}] {}", e.code, e.message),
+        Ok(v) => println!("  Result: {}", v.stringify(false)?),
+    }
     Ok(())
 }

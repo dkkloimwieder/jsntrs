@@ -182,7 +182,7 @@ impl AstArena {
 
     /// Maximum AST nodes before the parser bails. Prevents OOM from complex
     /// expressions that produce a very large number of nodes.
-    const MAX_NODES: usize = 100_000;
+    pub(super) const MAX_NODES: usize = 100_000;
 
     /// Allocate a new AST node.
     ///
@@ -273,6 +273,15 @@ pub enum Expr {
     },
     /// String literal.
     StringLit { value: String, pos: usize },
+    /// Template with literal text and embedded expressions.
+    Template {
+        parts: Vec<TemplatePart>,
+        pos: usize,
+        end: usize,
+        keep_array: bool,
+        focus: Option<String>,
+        index: Option<String>,
+    },
     /// Numeric literal.
     NumberLit { value: f64, raw: String, pos: usize },
     /// Boolean or null literal (true, false, null).
@@ -291,9 +300,7 @@ pub enum Expr {
     },
     /// Wildcard (*).
     ///
-    /// `keep_array` records a trailing `[]`; see
-    /// [`crate::parser::process::wrap_decorated_step`] for how each context
-    /// consumes it.
+    /// `keep_array` records a trailing `[]` on the wildcard.
     Wildcard { keep_array: bool, pos: usize },
     /// Descendant (**).
     ///
@@ -436,6 +443,7 @@ impl Expr {
         match self {
             Expr::Name { pos, .. }
             | Expr::StringLit { pos, .. }
+            | Expr::Template { pos, .. }
             | Expr::NumberLit { pos, .. }
             | Expr::ValueLit { pos, .. }
             | Expr::Variable { pos, .. }
@@ -456,6 +464,30 @@ impl Expr {
             | Expr::Transform { pos, .. }
             | Expr::Sort { pos, .. }
             | Expr::Grouped { pos, .. } => *pos,
+        }
+    }
+}
+
+/// A template segment and the UTF-8 byte range of its original spelling.
+#[derive(Debug, Clone)]
+pub enum TemplatePart {
+    Text {
+        value: String,
+        source: std::ops::Range<usize>,
+    },
+    Expr {
+        /// `NodeId::EMPTY` represents an empty interpolation.
+        node: NodeId,
+        /// Includes the enclosing braces.
+        source: std::ops::Range<usize>,
+    },
+}
+
+impl TemplatePart {
+    pub(super) fn expression(&self) -> Option<NodeId> {
+        match self {
+            Self::Expr { node, .. } if !node.is_empty() => Some(*node),
+            _ => None,
         }
     }
 }
@@ -491,6 +523,9 @@ pub(crate) fn push_children(expr: &Expr, out: &mut Vec<NodeId>) {
             push_group_pairs(group.as_ref(), out);
         }
         Expr::Variable { group, .. } => push_group_pairs(group.as_ref(), out),
+        Expr::Template { parts, .. } => {
+            out.extend(parts.iter().filter_map(TemplatePart::expression));
+        }
         Expr::Grouped { expr, group, .. } => {
             out.push(*expr);
             push_group_pairs(Some(group), out);

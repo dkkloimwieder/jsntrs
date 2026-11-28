@@ -1,7 +1,6 @@
 //! Streaming evaluator for multiple compiled expressions.
 //!
-//! Single-threaded design: each JSON stream gets its own evaluator on its own
-//! thread. No locking, no atomic operations. Compile once, evaluate many.
+//! Each stream can reuse one evaluator on its own thread.
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -13,7 +12,9 @@ use crate::value::Value;
 
 /// Telemetry hook for [`StreamEvaluator`].
 pub trait MetricsHook {
-    /// Called after each expression evaluation with timing and path info.
+    /// Called for each evaluated slot, including the first error in a batch.
+    /// `fast_path` is true when the top-level fast path produced the result.
+    /// Removed and out-of-range slots produce no event.
     fn on_eval(
         &self,
         expr_index: usize,
@@ -124,7 +125,8 @@ impl StreamEvaluator {
         Ok(())
     }
 
-    /// Remove the expression at the given index. The index is NOT reused.
+    /// Clear the expression at the given index. Adding a new expression appends a slot.
+    /// [`Self::replace`] can restore a cleared slot.
     ///
     /// # Errors
     /// Returns an error if the index is out of range.
@@ -142,7 +144,7 @@ impl StreamEvaluator {
         Ok(())
     }
 
-    /// Remove all expressions.
+    /// Clear all slots. The next expression gets index zero.
     pub fn reset(&mut self) {
         self.exprs.clear();
     }
@@ -152,7 +154,7 @@ impl StreamEvaluator {
         self.exprs.len()
     }
 
-    /// Returns true if no expressions are registered.
+    /// Returns true if there are no slots. Removing an expression keeps its slot.
     pub fn is_empty(&self) -> bool {
         self.exprs.is_empty()
     }
@@ -199,22 +201,11 @@ impl StreamEvaluator {
         let needs_env = !self.custom_funcs.is_empty() || cancel.is_some();
         let custom_env = if needs_env {
             let mut env =
-                crate::evaluator::Environment::new_eval_child(crate::stdlib::cached_root_env());
+                crate::evaluator::Environment::new_eval_child(&crate::stdlib::cached_root_env());
             if let Some(cancel) = cancel {
                 env.set_cancel(cancel);
             }
-            for (name, func) in &self.custom_funcs {
-                let arc_fn = Arc::clone(func);
-                let builtin: std::rc::Rc<crate::evaluator::BuiltinFn> =
-                    std::rc::Rc::new(move |args: &[Value], focus: &Value| arc_fn(args, focus));
-                env.bind(
-                    name.clone(),
-                    Value::Function(Box::new(crate::evaluator::FunctionValue::Builtin(builtin))),
-                );
-            }
-            if !input.is_undefined() {
-                env.bind("$", input.clone());
-            }
+            crate::expression::bind_custom_functions(&env, &self.custom_funcs);
             Some(std::rc::Rc::new(env))
         } else {
             None
@@ -233,14 +224,11 @@ impl StreamEvaluator {
             };
 
             let start = self.metrics.as_ref().map(|_| Instant::now());
-            let eval_result = match custom_env {
-                Some(ref env) => expr.evaluate_with_env(input, env),
-                None => expr.evaluate_value(input),
-            };
+            let eval_result = expr.evaluate_in_environment(input, custom_env.as_deref());
             match eval_result {
-                Ok(val) => {
+                Ok((val, fast_path)) => {
                     if let (Some(hook), Some(start)) = (&self.metrics, start) {
-                        hook.on_eval(idx, expr.is_fast_path(), start.elapsed(), None);
+                        hook.on_eval(idx, fast_path, start.elapsed(), None);
                     }
                     results.push(if val.is_undefined() { None } else { Some(val) });
                 }
@@ -286,7 +274,7 @@ impl StreamEvaluator {
             .unwrap_or(Value::Undefined))
     }
 
-    /// Returns cache statistics.
+    /// Returns the expression slot count, including cleared slots.
     pub fn stats(&self) -> StreamStats {
         StreamStats {
             expressions: self.exprs.len(),
@@ -297,6 +285,47 @@ impl StreamEvaluator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metrics_report_the_path_that_produced_each_result() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        type Events = Vec<(usize, bool, Option<&'static str>)>;
+        struct Recorder(Rc<RefCell<Events>>);
+        impl MetricsHook for Recorder {
+            fn on_eval(&self, idx: usize, fast: bool, _: Duration, err: Option<&JsonataError>) {
+                self.0.borrow_mut().push((idx, fast, err.map(|e| e.code)));
+            }
+        }
+
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let mut stream =
+            StreamEvaluator::new(Vec::new()).with_metrics(Box::new(Recorder(Rc::clone(&events))));
+        let items = stream.compile("items").unwrap();
+        let sum = stream.compile("$sum(items)").unwrap();
+        let fail = stream.compile("$error('stop')").unwrap();
+        let input = Value::from_json_str(r#"{"items":[1,2]}"#).unwrap();
+        assert_eq!(stream.eval_one(&input, sum).unwrap(), Value::Number(3.0));
+
+        let stream = stream.with_custom_functions(vec![(
+            "sum".into(),
+            Arc::new(|_, _| Ok(Value::Number(42.0))),
+        )]);
+        assert_eq!(stream.eval_one(&input, sum).unwrap(), Value::Number(42.0));
+        let error = stream
+            .eval_many(&input, &[usize::MAX, items, fail, sum])
+            .unwrap_err();
+        assert_eq!(
+            *events.borrow(),
+            [
+                (sum, true, None),
+                (sum, false, None),
+                (items, true, None),
+                (fail, false, Some(error.code)),
+            ]
+        );
+    }
 
     #[test]
     fn compile_and_eval_one() {

@@ -7,12 +7,14 @@
 #![expect(missing_docs)]
 
 use std::fmt;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
+use std::sync::Arc;
 
 use crate::error::{JsonataError, JsonataResult};
 use crate::parser::{AstArena, Expr, NodeId};
 use crate::value::Value;
 
+use super::closure_scopes::{self, Capture, RetainedFunction, Trace};
 use super::environment::Environment;
 use super::eval_no_stack_check;
 
@@ -42,6 +44,12 @@ pub enum FunctionValue {
 
     /// User-defined lambda (function expression).
     Lambda(Rc<Lambda>),
+
+    Regex(Rc<crate::stdlib::regex::RegexMatcher>),
+
+    Captured(Rc<CapturedFunction>),
+
+    Retained(Rc<RetainedFunction>),
 }
 
 impl fmt::Debug for FunctionValue {
@@ -53,6 +61,9 @@ impl fmt::Debug for FunctionValue {
                 write!(f, "SignedBuiltin({} params)", signature.len())
             }
             FunctionValue::Lambda(l) => write!(f, "Lambda({:?})", l.params),
+            FunctionValue::Regex(_) => write!(f, "Regex(<matcher>)"),
+            FunctionValue::Captured(_) => write!(f, "Captured(<fn>)"),
+            FunctionValue::Retained(root) => root.function.fmt(f),
         }
     }
 }
@@ -61,14 +72,199 @@ impl fmt::Debug for FunctionValue {
 #[derive(Debug)]
 pub struct Lambda {
     pub params: Vec<String>,
-    pub body: NodeId,
-    pub closure: Rc<Environment>,
+    // Keep the body paired with its defining AST. A caller such as `$eval`
+    // can be running an unrelated program with overlapping node indices.
+    arena: Arc<AstArena>,
+    body: NodeId,
+    closure: Rc<Capture>,
     /// Parsed at compile time; `None` for an untyped lambda.
-    pub signature: Option<std::sync::Arc<[super::ParamSpec]>>,
+    pub signature: Option<Arc<[super::ParamSpec]>>,
     pub captured_focus: Value,
-    /// Does the body hand a callee's result straight back? See
-    /// [`body_is_tail_call`].
+    /// Whether the body returns a callee's result directly.
     pub tail_call_body: bool,
+}
+
+impl Lambda {
+    pub(crate) fn body_ast(&self) -> (&AstArena, NodeId) {
+        (&self.arena, self.body)
+    }
+
+    pub(crate) fn closure_env(&self, caller: &Environment) -> Option<Rc<Environment>> {
+        caller.captured_scope(&self.closure)
+    }
+}
+
+/// An interpreted callable whose captured values are visible to scope tracing.
+#[derive(Debug)]
+pub struct CapturedFunction {
+    closure: Rc<Capture>,
+    kind: CapturedFunctionKind,
+}
+
+#[derive(Debug)]
+enum CapturedFunctionKind {
+    Partial {
+        function: FunctionValue,
+        bound: Vec<Option<Value>>,
+    },
+    Composition {
+        inner: FunctionValue,
+        outer: FunctionValue,
+    },
+    Transform {
+        arena: Arc<AstArena>,
+        pattern: NodeId,
+        update: NodeId,
+        delete: Option<NodeId>,
+    },
+}
+
+impl FunctionValue {
+    pub(crate) fn unrooted(&self) -> &Self {
+        match self {
+            Self::Retained(root) => &root.function,
+            other => other,
+        }
+    }
+
+    pub(super) fn captures_scope(&self) -> bool {
+        self.capture_key().is_some()
+    }
+
+    pub(super) fn capture_key(&self) -> Option<*const ()> {
+        match self {
+            Self::Lambda(lambda) => Some(Rc::as_ptr(lambda).cast()),
+            Self::Captured(function) => Some(Rc::as_ptr(function).cast()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn private_lambda_binding(&self, capture: &Weak<Capture>) -> bool {
+        matches!(self, Self::Lambda(lambda) if Rc::strong_count(lambda) == 1
+            && std::ptr::eq(Rc::as_ptr(&lambda.closure), capture.as_ptr()))
+    }
+
+    pub(super) fn independent_capture(&self) -> Option<&Capture> {
+        match self {
+            Self::Lambda(lambda)
+                if Rc::strong_count(lambda) == 1
+                    && Rc::strong_count(&lambda.closure) == 1
+                    && closure_scopes::is_untracked_leaf(&lambda.captured_focus) =>
+            {
+                Some(&lambda.closure)
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn trace(&self, trace: &mut Trace) {
+        match self.unrooted() {
+            Self::Lambda(lambda) if trace.visit_once(lambda) => {
+                trace.capture(&lambda.closure);
+                trace.value(&lambda.captured_focus);
+            }
+            Self::Captured(function) if trace.visit_once(function) => {
+                trace.capture(&function.closure);
+                match &function.kind {
+                    CapturedFunctionKind::Partial { function, bound } => {
+                        trace.function(function);
+                        for arg in bound.iter().flatten() {
+                            trace.value(arg);
+                        }
+                    }
+                    CapturedFunctionKind::Composition { inner, outer } => {
+                        trace.function(inner);
+                        trace.function(outer);
+                    }
+                    CapturedFunctionKind::Transform { .. } => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn compose(inner: &Self, outer: &Self, env: &Environment) -> Value {
+        Self::captured(
+            env,
+            CapturedFunctionKind::Composition {
+                inner: inner.unrooted().clone(),
+                outer: outer.unrooted().clone(),
+            },
+        )
+    }
+
+    pub(super) fn transform(
+        arena: &Arc<AstArena>,
+        pattern: NodeId,
+        update: NodeId,
+        delete: Option<NodeId>,
+        env: &Environment,
+    ) -> Value {
+        Self::captured(
+            env,
+            CapturedFunctionKind::Transform {
+                arena: Arc::clone(arena),
+                pattern,
+                update,
+                delete,
+            },
+        )
+    }
+
+    fn captured(env: &Environment, kind: CapturedFunctionKind) -> Value {
+        Value::Function(Box::new(Self::Captured(Rc::new(CapturedFunction {
+            closure: env.capture(),
+            kind,
+        }))))
+    }
+}
+
+impl CapturedFunction {
+    fn call(
+        &self,
+        args: &[Value],
+        focus: &Value,
+        caller: &Rc<Environment>,
+        arena: &AstArena,
+    ) -> JsonataResult {
+        let scope = caller
+            .captured_scope(&self.closure)
+            .ok_or_else(expired_capture)?;
+        match &self.kind {
+            CapturedFunctionKind::Partial { function, bound } => {
+                let mut args = args.iter();
+                let full_args: Vec<_> = bound
+                    .iter()
+                    .map(|value| {
+                        value
+                            .as_ref()
+                            .or_else(|| args.next())
+                            .cloned()
+                            .unwrap_or(Value::Undefined)
+                    })
+                    .collect();
+                call_function(function, &full_args, focus, &scope, arena)
+            }
+            CapturedFunctionKind::Composition { inner, outer } => {
+                let intermediate =
+                    super::collapse_sequence(call_function(inner, args, focus, &scope, arena)?);
+                call_function(outer, &[intermediate], focus, &scope, arena)
+            }
+            CapturedFunctionKind::Transform {
+                arena,
+                pattern,
+                update,
+                delete,
+            } => {
+                let doc = super::transform_document(args)?;
+                super::apply_transform(arena, *pattern, *update, *delete, &doc, &scope)
+            }
+        }
+    }
+}
+
+fn expired_capture() -> JsonataError {
+    JsonataError::new("D3001", "the function's captured scope is unavailable")
 }
 
 /// Is the lambda body a call in tail position — i.e. does the call's result
@@ -148,7 +344,7 @@ pub(super) fn call_site_name(arena: &AstArena, procedure: NodeId) -> &str {
 /// # Errors
 /// Returns JSONata errors for undefined functions, type mismatches, or evaluation failures.
 pub fn eval_function(
-    arena: &AstArena,
+    arena: &Arc<AstArena>,
     node: NodeId,
     input: &Value,
     env: &Rc<Environment>,
@@ -184,7 +380,7 @@ pub fn eval_function(
             // Check if this is a Name procedure that exists in env as a function
             // but was accessed without $ → T1005.
             if let Expr::Name { value, .. } = arena.get(procedure)
-                && let Some(Value::Function(_)) = env.lookup(value)
+                && let Some(Value::Function(_)) = env.lookup_binding(value)
             {
                 return Err(JsonataError::new(
                     "T1005",
@@ -216,7 +412,7 @@ pub fn eval_function(
 
     // Signature validation for SignedBuiltins at direct call site.
     // HOF callbacks bypass this (they go through call_function instead).
-    if let FunctionValue::SignedBuiltin { signature, .. } = &*func {
+    if let FunctionValue::SignedBuiltin { signature, .. } = func.unrooted() {
         let (coerced, return_undefined) =
             super::process_call_args(signature, &args).map_err(|e| e.or_token(name))?;
         if return_undefined {
@@ -231,7 +427,7 @@ pub fn eval_function(
     // lambda body, return a TailCall sentinel instead of recursing. The
     // call-site name rides along so the trampoline that eventually applies
     // it can attribute failures to this callee.
-    if thunk && let FunctionValue::Lambda(_) = &*func {
+    if thunk && let FunctionValue::Lambda(_) = func.unrooted() {
         return Ok(Value::TailCall(Box::new(TailCall {
             func: *func,
             args,
@@ -266,7 +462,12 @@ pub(super) fn call_result_is_sequence(result: &Value) -> bool {
 }
 
 /// Evaluate a lambda expression node, creating a closure.
-pub fn eval_lambda(arena: &AstArena, node: NodeId, input: &Value, env: &Rc<Environment>) -> Value {
+pub fn eval_lambda(
+    arena: &Arc<AstArena>,
+    node: NodeId,
+    input: &Value,
+    env: &Rc<Environment>,
+) -> Value {
     let (params, body, sig) = match arena.get(node) {
         Expr::Lambda {
             params,
@@ -276,7 +477,7 @@ pub fn eval_lambda(arena: &AstArena, node: NodeId, input: &Value, env: &Rc<Envir
         } => (
             params.clone(),
             *body,
-            signature.as_ref().map(|s| std::sync::Arc::clone(&s.params)),
+            signature.as_ref().map(|s| Arc::clone(&s.params)),
         ),
         _ => unreachable!("eval_lambda called on non-Lambda node"),
     };
@@ -289,16 +490,14 @@ pub fn eval_lambda(arena: &AstArena, node: NodeId, input: &Value, env: &Rc<Envir
         })
         .collect();
 
-    // The closure capture below can form an Rc cycle once the lambda is
-    // bound into `env`'s scope chain; the API boundary breaks survivors.
-    env.note_closure_env(env);
     Value::Function(Box::new(FunctionValue::Lambda(Rc::new(Lambda {
         params: param_names,
         tail_call_body: body_is_tail_call(arena, body),
+        arena: Arc::clone(arena),
         body,
-        closure: Rc::clone(env),
+        closure: env.capture(),
         signature: sig,
-        captured_focus: input.clone(),
+        captured_focus: closure_scopes::unroot(input).unwrap_or_else(|| input.clone()),
     }))))
 }
 
@@ -307,7 +506,7 @@ pub fn eval_lambda(arena: &AstArena, node: NodeId, input: &Value, env: &Rc<Envir
 /// # Errors
 /// Returns `T1007` or `T1008` for invalid partial application targets.
 pub fn eval_partial(
-    arena: &AstArena,
+    arena: &Arc<AstArena>,
     node: NodeId,
     input: &Value,
     env: &Rc<Environment>,
@@ -330,7 +529,7 @@ pub fn eval_partial(
         Value::Undefined => {
             // Distinguish T1007 vs T1008 based on whether the name exists in env.
             if let Expr::Name { value, .. } = arena.get(procedure) {
-                if env.lookup(value).is_some() {
+                if env.lookup_binding(value).is_some() {
                     return Err(JsonataError::new(
                         "T1007",
                         "attempted to partially apply a function referenced without $",
@@ -366,40 +565,23 @@ pub fn eval_partial(
     };
 
     // Evaluate bound args, tracking placeholders.
-    let mut bound_args = Vec::with_capacity(arguments.len());
-    let mut is_placeholder = Vec::with_capacity(arguments.len());
+    let mut bound = Vec::with_capacity(arguments.len());
     for &arg_node in &arguments {
         if matches!(arena.get(arg_node), Expr::Placeholder { .. }) {
-            is_placeholder.push(true);
-            bound_args.push(Value::Undefined);
+            bound.push(None);
         } else {
-            is_placeholder.push(false);
             let val = super::eval_operand(arena, arg_node, input, env)?;
-            bound_args.push(val);
+            bound.push(Some(closure_scopes::unroot(&val).unwrap_or(val)));
         }
     }
 
-    let env_clone = Rc::clone(env);
-    let partial_fn: Rc<super::EnvAwareBuiltinFn> = Rc::new(
-        move |args: &[Value],
-              focus: &Value,
-              _env: &Rc<super::Environment>,
-              arena: &crate::parser::AstArena| {
-            let mut full_args = bound_args.clone();
-            let mut arg_idx = 0;
-            for (i, &placeholder) in is_placeholder.iter().enumerate() {
-                if placeholder && arg_idx < args.len() {
-                    full_args[i] = args[arg_idx].clone();
-                    arg_idx += 1;
-                }
-            }
-            super::call_function(&func, &full_args, focus, &env_clone, arena)
+    Ok(FunctionValue::captured(
+        env,
+        CapturedFunctionKind::Partial {
+            function: func.unrooted().clone(),
+            bound,
         },
-    );
-
-    Ok(Value::Function(Box::new(FunctionValue::EnvAwareBuiltin(
-        partial_fn,
-    ))))
+    ))
 }
 
 /// Trampoline iteration budget per unit of configured recursion depth.
@@ -420,18 +602,53 @@ pub fn call_function(
     env: &Rc<Environment>,
     arena: &AstArena,
 ) -> JsonataResult {
-    // Short-circuit builtins: they never produce TailCall, so skip the
-    // trampoline setup (avoids cloning func + args.to_vec()).
-    match func {
-        FunctionValue::SignedBuiltin { func: f, .. } => return f(args, focus),
-        FunctionValue::Builtin(f) => return f(args, focus),
-        FunctionValue::EnvAwareBuiltin(f) => return f(args, focus, env, arena),
-        FunctionValue::Lambda(_) => {}
+    match func.unrooted() {
+        FunctionValue::SignedBuiltin { func: f, .. } | FunctionValue::Builtin(f) => f(args, focus),
+        FunctionValue::EnvAwareBuiltin(f) => f(args, focus, env, arena),
+        FunctionValue::Regex(matcher) => matcher.call(args),
+        FunctionValue::Captured(function) => function.call(args, focus, env, arena),
+        FunctionValue::Lambda(_) => call_lambdas(func, args, focus, env, arena),
+        FunctionValue::Retained(_) => unreachable!("unrooted returns the underlying callable"),
     }
+}
 
+fn call_lambdas(
+    func: &FunctionValue,
+    args: &[Value],
+    focus: &Value,
+    env: &Rc<Environment>,
+    arena: &AstArena,
+) -> JsonataResult {
+    let mut current_func = func.clone();
+    let result = run_trampoline(&mut current_func, args, focus, env, arena);
+    release_tail_target(current_func);
+    result
+}
+
+/// A tail call carries its target out of the lexical frame that made it.
+/// Check for private bindings once the trampoline no longer owns that alias.
+fn release_tail_target(function: FunctionValue) {
+    let scope = match &function {
+        FunctionValue::Lambda(lambda) if Rc::strong_count(lambda) == 2 => {
+            lambda.closure.orphaned_scope()
+        }
+        _ => None,
+    };
+    drop(function);
+    if let Some(scope) = scope {
+        closure_scopes::release_tail_scope(&scope);
+    }
+}
+
+fn run_trampoline(
+    current_func: &mut FunctionValue,
+    args: &[Value],
+    focus: &Value,
+    env: &Rc<Environment>,
+    arena: &AstArena,
+) -> JsonataResult {
     let counter = env.call_counter();
     let max_iter = counter.max as usize * TAIL_CALL_ITERATIONS_PER_DEPTH;
-    let mut current_func = func.clone();
     let mut current_args: Vec<Value> = args.to_vec();
     let mut iter = 0;
     // Attribution for the frame currently being applied. Empty on the first
@@ -446,32 +663,61 @@ pub fn call_function(
             return Err(JsonataError::new("D3001", "evaluation cancelled"));
         }
 
-        match &current_func {
-            FunctionValue::SignedBuiltin { func: f, .. } => {
-                return f(&current_args, focus).map_err(|e| e.or_token(&current_token));
+        let FunctionValue::Lambda(lambda) = current_func.unrooted() else {
+            return call_function(current_func, &current_args, focus, env, arena)
+                .map_err(|e| e.or_token(&current_token));
+        };
+        // Lambda signature validation.
+        if let Some(specs) = &lambda.signature {
+            let (coerced, return_undefined) = super::process_call_args(specs, &current_args)
+                .map_err(|e| e.or_token(&current_token))?;
+            if return_undefined {
+                return Ok(Value::Undefined);
             }
-            FunctionValue::Builtin(f) => {
-                return f(&current_args, focus).map_err(|e| e.or_token(&current_token));
+            if let Some(coerced) = coerced {
+                current_args = coerced;
             }
-            FunctionValue::EnvAwareBuiltin(f) => {
-                return f(&current_args, focus, env, arena).map_err(|e| e.or_token(&current_token));
-            }
-            FunctionValue::Lambda(lambda) => {
-                // Lambda signature validation.
-                if let Some(specs) = &lambda.signature {
-                    let (coerced, return_undefined) =
-                        super::process_call_args(specs, &current_args)
-                            .map_err(|e| e.or_token(&current_token))?;
-                    if return_undefined {
-                        return Ok(Value::Undefined);
-                    }
-                    if let Some(coerced) = coerced {
-                        current_args = coerced;
-                    }
-                }
+        }
 
-                let depth = counter.depth.get() + 1;
-                if depth > counter.max {
+        let depth = counter.depth.get() + 1;
+        if depth > counter.max {
+            return Err(JsonataError::new(
+                "U1001",
+                format!(
+                    "stack overflow error: evaluation exceeded stack depth {}",
+                    counter.max
+                ),
+            )
+            .or_token(&current_token));
+        }
+        let child_env = {
+            let ce = env
+                .call_scope(&lambda.closure)
+                .ok_or_else(expired_capture)?;
+            for (i, param) in lambda.params.iter().enumerate() {
+                let val = current_args.get(i).cloned().unwrap_or(Value::Undefined);
+                ce.bind(param.clone(), val);
+            }
+            Rc::new(ce)
+        };
+
+        // Zero-param closures use captured focus.
+        let body_focus = if lambda.params.is_empty() && current_args.is_empty() {
+            &lambda.captured_focus
+        } else {
+            focus
+        };
+
+        counter.depth.set(depth);
+        let result =
+            super::eval_with_stack_check(&lambda.arena, lambda.body, body_focus, &child_env);
+        counter.depth.set(depth - 1);
+        drop(child_env);
+
+        match result {
+            Ok(Value::TailCall(tc)) => {
+                iter += 1;
+                if iter > max_iter {
                     return Err(JsonataError::new(
                         "U1001",
                         format!(
@@ -481,60 +727,24 @@ pub fn call_function(
                     )
                     .or_token(&current_token));
                 }
-                counter.depth.set(depth);
-
-                let child_env = {
-                    let ce = Environment::new_child(Rc::clone(&lambda.closure));
-                    for (i, param) in lambda.params.iter().enumerate() {
-                        let val = current_args.get(i).cloned().unwrap_or(Value::Undefined);
-                        ce.bind(param.clone(), val);
-                    }
-                    Rc::new(ce)
-                };
-
-                // Zero-param closures use captured focus.
-                let body_focus = if lambda.params.is_empty() && current_args.is_empty() {
-                    &lambda.captured_focus
-                } else {
-                    focus
-                };
-
-                let result =
-                    super::eval_with_stack_check(arena, lambda.body, body_focus, &child_env);
-                counter.depth.set(depth - 1);
-
-                match result {
-                    Ok(Value::TailCall(tc)) => {
-                        iter += 1;
-                        if iter > max_iter {
-                            return Err(JsonataError::new(
-                                "U1001",
-                                format!(
-                                    "stack overflow error: evaluation exceeded stack depth {}",
-                                    counter.max
-                                ),
-                            )
-                            .or_token(&current_token));
-                        }
-                        current_func = tc.func;
-                        current_args = tc.args;
-                        current_token = tc.token;
-                    }
-                    // The body is a syntactic position: the reference
-                    // evaluates it with `evaluate()`, so a sequence has
-                    // already collapsed by the time `applyProcedure`
-                    // returns — unless the body is a tail-position call,
-                    // whose result the trampoline hands back raw
-                    // (jsntrs-p0v.6).
-                    other if lambda.tail_call_body => {
-                        return other.map_err(|e| e.or_token(&current_token));
-                    }
-                    other => {
-                        return other
-                            .map(super::collapse_sequence)
-                            .map_err(|e| e.or_token(&current_token));
-                    }
-                }
+                let retired = std::mem::replace(current_func, tc.func);
+                current_args = tc.args;
+                current_token = tc.token;
+                release_tail_target(retired);
+            }
+            // The body is a syntactic position: the reference
+            // evaluates it with `evaluate()`, so a sequence has
+            // already collapsed by the time `applyProcedure`
+            // returns — unless the body is a tail-position call,
+            // whose result the trampoline hands back raw
+            // (jsntrs-p0v.6).
+            other if lambda.tail_call_body => {
+                return other.map_err(|e| e.or_token(&current_token));
+            }
+            other => {
+                return other
+                    .map(super::collapse_sequence)
+                    .map_err(|e| e.or_token(&current_token));
             }
         }
     }

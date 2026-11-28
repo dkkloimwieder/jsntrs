@@ -9,10 +9,10 @@ or use the library.
 
 | id | what | acquired via | pin | needs |
 |---|---|---|---|---|
-| `jsntrs` | this repo, native | `cargo build --release -p jsntrs --features bench-bin` | — | cargo |
-| `jsntrs-wasi` | this repo, wasm32-wasip2 | same, `--target wasm32-wasip2` | — | cargo, `rustup target add wasm32-wasip2`, wasmtime |
+| `jsntrs` | this repo, native | `cargo build --release -p jsntrs --features bench-bin,mimalloc-alloc` | — | cargo |
+| `jsntrs-wasi` | this repo, wasm32-wasip2 | `cargo build --release -p jsntrs --features bench-bin --target wasm32-wasip2` | — | cargo, `rustup target add wasm32-wasip2`, wasmtime |
 | `go-gnata` | the Go implementation jsntrs was ported from | `engines/go/go.mod` → Go module proxy | `recolabs/gnata v0.2.3` | go ≥ 1.25.6 (network on first build) |
-| `jsonata-js` | the reference JavaScript implementation | `engines/js/package.json` → npm | `jsonata 2.1.0` (lockfile) | node, npm |
+| `jsonata-js` | the reference JavaScript implementation | `engines/js/package.json` → npm | `jsonata 2.2.2` (lockfile) | node, npm |
 | `jsonata-core` | competing Rust implementation (txjmb) | `engines/jsonata-core/Cargo.toml` → crates.io | `=2.2.7` | cargo |
 | `jsonata-rs` | competing Rust implementation (Stedi) | `engines/jsonata-rs/Cargo.toml` → crates.io | `=0.3.4` (alpha, unstable API) | cargo |
 
@@ -25,19 +25,21 @@ To benchmark a local Go gnata checkout instead of the pinned release, drop a
 
 ## Running
 
+Run these commands from the repository root.
+
 ```sh
 bench/run_matrix.sh --list-engines          # availability banner only
 bench/run.sh                                # tiny preset: 8 expressions, 477-byte fixture
-bench/run_matrix.sh --preset full           # 1k/10k/100k grid → results/matrix.csv
+bench/run_matrix.sh --preset full           # 1k/10k/100k grid → bench/results/matrix.csv
 bench/run_matrix.sh --preset full --payloads 1k --engines jsntrs,jsonata-js
 bench/run_matrix.sh --preset tiny --smoke   # correctness diff, no timing
 bench/run_bench.sh --quick                  # catalog runner: ~17 representative rows
-bench/run_bench.sh --section string,regex --size 1k --csv results/catalog.csv
+bench/run_bench.sh --section string,regex --size 1k --csv bench/results/catalog.csv
 bench/mem_profile.sh                        # peak RSS + Go MEMSTATS + DHAT
 ```
 
 Orchestrator requirements (hard, not per-engine): `hyperfine`, `python3`,
-GNU coreutils. `bench/summarize.py results/matrix.csv [--run latest|all|ID]
+GNU coreutils. `bench/summarize.py bench/results/matrix.csv [--run latest|all|ID]
 --format table|markdown|wide-csv` renders the tidy CSV.
 
 ## Protocol
@@ -80,9 +82,8 @@ are what a run reports, and each keeps runs apart:
 
 ## Known methodology asymmetries
 
-- **Allocator**: `jsntrs-bench` runs with mimalloc (the crate's default
-  feature); the other engines ship their stock allocators. Competitors are
-  measured as they ship.
+- The harness enables `mimalloc-alloc` for the native `jsntrs-bench`
+  binary. The other engines run with their stock allocators.
 - **jsonata-rs parses per iteration**: its public API takes the input
   document as a string and re-parses it on every `evaluate()` call, and its
   arena does not free between calls. Its rows are labelled
@@ -102,8 +103,8 @@ python3 bench/generate_fixtures.py               # generate whatever is missing
 python3 bench/generate_fixtures.py --check       # verify against fixtures.sha256
 ```
 
-The orchestrators auto-generate a missing fixture on demand (disable with
-`--no-autogen`). `fixtures/account/*.json` are symlinks into the `data_*`
+The matrix runner generates missing fixtures unless you pass `--no-autogen`.
+The catalog runner uses available files. `fixtures/account/*.json` are symlinks into the `data_*`
 files; a dangling symlink simply makes the size-fallback chain pick a
 smaller fixture. `run_bench.sh` then says so and labels the row — on screen,
 in `results/json/`, and in the CSV — with the size it actually benchmarked,

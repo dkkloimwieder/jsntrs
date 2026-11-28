@@ -1,13 +1,56 @@
 //! Hand-written lexer: source text to a `Token` stream, one token at a time.
 //!
 //! The parser pulls tokens on demand, so there is no token vector; string,
-//! number, regex and backtick-name scanning all live here.
+//! number, regex, backtick-name and template scanning all live here.
 
 mod token;
 
 pub use token::{Token, TokenType};
 
+use std::collections::HashMap;
+use std::ops::Range;
+
 use crate::error::JsonataError;
+
+pub(crate) const TEMPLATE_DELIMITER_LEN: usize = 2;
+
+#[derive(Default)]
+pub(crate) struct SourceComments {
+    pub(crate) root: Vec<Range<usize>>,
+    pub(crate) interpolations: HashMap<usize, Vec<Range<usize>>>,
+}
+
+#[derive(Clone, Copy)]
+enum TemplateDelimiter {
+    Guillemet,
+    DoubleAngle,
+}
+
+impl TemplateDelimiter {
+    fn open(self) -> &'static str {
+        match self {
+            Self::Guillemet => "«",
+            Self::DoubleAngle => "<<",
+        }
+    }
+
+    fn close(self) -> &'static str {
+        match self {
+            Self::Guillemet => "»",
+            Self::DoubleAngle => ">>",
+        }
+    }
+}
+
+struct TemplateFrame {
+    delimiter: TemplateDelimiter,
+    interpolation: Option<Interpolation>,
+}
+
+struct Interpolation {
+    start: usize,
+    brace_depth: usize,
+}
 
 /// Lexer tokenizes a JSONata expression string.
 ///
@@ -15,6 +58,9 @@ use crate::error::JsonataError;
 pub struct Lexer {
     src: Vec<u8>,
     pos: usize,
+    templates: Vec<TemplateFrame>,
+    /// The formatter and highlighter request byte ranges for comments.
+    pub(crate) comments: Option<SourceComments>,
 }
 
 impl Lexer {
@@ -23,6 +69,8 @@ impl Lexer {
         Self {
             src: src.as_bytes().to_vec(),
             pos: 0,
+            templates: Vec::new(),
+            comments: None,
         }
     }
 
@@ -34,6 +82,45 @@ impl Lexer {
     /// # Errors
     /// Returns a `JsonataError` with an S0xxx code for malformed tokens.
     pub fn next(&mut self, infix: bool) -> Result<Token, JsonataError> {
+        if let Some(frame) = self.templates.last()
+            && frame.interpolation.is_none()
+        {
+            return self.scan_template_text(frame.delimiter);
+        }
+
+        let result = self.next_expression_token(infix);
+        let Some(frame) = self.templates.last_mut() else {
+            return result;
+        };
+        let Some(interpolation) = &mut frame.interpolation else {
+            return result;
+        };
+        let mut token = result.map_err(|error| {
+            if error.position.is_some() {
+                error
+            } else {
+                error.with_position(self.pos)
+            }
+        })?;
+        match token.typ {
+            TokenType::LBrace => interpolation.brace_depth += 1,
+            TokenType::RBrace if interpolation.brace_depth == 0 => {
+                frame.interpolation = None;
+                token.typ = TokenType::TemplateExprEnd;
+            }
+            TokenType::RBrace => interpolation.brace_depth -= 1,
+            TokenType::EOF => {
+                return Err(lex_error("S0203", "unterminated template interpolation")
+                    .with_token("(end)")
+                    .with_value("}")
+                    .with_position(self.pos));
+            }
+            _ => {}
+        }
+        Ok(token)
+    }
+
+    fn next_expression_token(&mut self, infix: bool) -> Result<Token, JsonataError> {
         // Iterative, not recursive: consecutive comments (or runs of
         // unrecognised characters) must not grow the stack.
         loop {
@@ -65,14 +152,26 @@ impl Lexer {
                     self.pos += 1;
                 }
                 if !closed {
-                    return Err(lex_error("S0106", "unclosed block comment"));
+                    return Err(
+                        lex_error("S0106", "unclosed block comment").with_position(start_pos)
+                    );
                 }
+                self.record_comment(start_pos..self.pos);
                 continue;
             }
 
             // Regex literal — only in prefix position
             if ch == b'/' && !infix {
                 return self.scan_regex(start_pos);
+            }
+
+            if self.src[start_pos..].starts_with("«".as_bytes()) {
+                return Ok(self.start_template(TemplateDelimiter::Guillemet));
+            }
+            // After an operand, '<' remains the comparison operator, so
+            // e.g. `a<<<b>>` compares `a` with the template `<<b>>`.
+            if !infix && ch == b'<' && self.peek(1) == Some(b'<') {
+                return Ok(self.start_template(TemplateDelimiter::DoubleAngle));
             }
 
             // Two-character operators — checked before single-character
@@ -128,8 +227,8 @@ impl Lexer {
                 // identifier above and comes back as a `Name` — it never
                 // reaches here. `id` can only be empty if `self.src[self.pos]`
                 // is a stop char, and every stop char is either whitespace
-                // (skipped at the top) or a `single_char_op` byte (returned
-                // above), so today nothing arrives. Keep the guard anyway:
+                // (skipped at the top) or a single-character operator
+                // (returned above), so today nothing arrives. Keep the guard anyway:
                 // without it, widening `is_stop_char` would spin this `loop`
                 // forever instead of failing a test.
                 self.pos += char_len_at(&self.src, self.pos);
@@ -157,17 +256,110 @@ impl Lexer {
         }
     }
 
-    /// Byte offset of the next character to scan — after [`Lexer::next`],
-    /// the end of the token it returned.
-    pub(crate) fn offset(&self) -> usize {
-        self.pos
+    fn record_comment(&mut self, comment: Range<usize>) {
+        let Some(comments) = &mut self.comments else {
+            return;
+        };
+        if let Some(interpolation) = self
+            .templates
+            .last()
+            .and_then(|frame| frame.interpolation.as_ref())
+        {
+            comments
+                .interpolations
+                .entry(interpolation.start)
+                .or_default()
+                .push(comment);
+        } else {
+            comments.root.push(comment);
+        }
     }
 
-    /// Restart scanning at `pos`, which the caller vouches is a token start
-    /// (or the end of the source). Lets one lexer re-read tokens the parser
-    /// already located instead of allocating one per position.
-    pub(crate) fn seek(&mut self, pos: usize) {
-        self.pos = pos;
+    fn start_template(&mut self, delimiter: TemplateDelimiter) -> Token {
+        let start = self.pos;
+        self.pos += TEMPLATE_DELIMITER_LEN;
+        self.templates.push(TemplateFrame {
+            delimiter,
+            interpolation: None,
+        });
+        Token::new(TokenType::TemplateStart, delimiter.open(), start)
+    }
+
+    fn scan_template_text(&mut self, delimiter: TemplateDelimiter) -> Result<Token, JsonataError> {
+        let start = self.pos;
+        let close = delimiter.close();
+        if self.src[start..].starts_with(close.as_bytes()) {
+            self.pos += TEMPLATE_DELIMITER_LEN;
+            self.templates.pop();
+            return Ok(Token::new(TokenType::TemplateEnd, close, start));
+        }
+        match self.peek(0) {
+            Some(b'{') => {
+                self.pos += 1;
+                if let Some(frame) = self.templates.last_mut() {
+                    frame.interpolation = Some(Interpolation {
+                        start,
+                        brace_depth: 0,
+                    });
+                }
+                return Ok(Token::new(TokenType::TemplateExprStart, "{", start));
+            }
+            Some(b'}') => {
+                return Err(
+                    lex_error("S0108", "unescaped closing brace in template text")
+                        .with_token("}")
+                        .with_position(start),
+                );
+            }
+            None => {
+                return Err(lex_error(
+                    "S0107",
+                    &format!("template string must be closed with {close}"),
+                )
+                .with_value(close)
+                .with_position(start));
+            }
+            _ => {}
+        }
+
+        let mut decoded = String::new();
+        let mut raw_start = start;
+        while self.pos < self.src.len()
+            && !self.src[self.pos..].starts_with(close.as_bytes())
+            && !matches!(self.src[self.pos], b'{' | b'}')
+        {
+            if self.src[self.pos] == b'\\' {
+                decoded.push_str(std::str::from_utf8(&self.src[raw_start..self.pos]).unwrap_or(""));
+                decoded.push(self.scan_template_escape()?);
+                raw_start = self.pos;
+            } else {
+                self.pos += 1;
+            }
+        }
+        decoded.push_str(std::str::from_utf8(&self.src[raw_start..self.pos]).unwrap_or(""));
+        Ok(Token::new(TokenType::TemplateText, decoded, start))
+    }
+
+    fn scan_template_escape(&mut self) -> Result<char, JsonataError> {
+        let start = self.pos;
+        let extra = match self.src.get(start + 1..) {
+            Some([]) => {
+                return Err(
+                    lex_error("S0103", "missing character after template escape")
+                        .with_position(start + 1),
+                );
+            }
+            Some([b'{' | b'}' | b'<' | b'>', ..]) => Some(char::from(self.src[start + 1])),
+            Some([0xC2, 0xAB, ..]) => Some('«'),
+            Some([0xC2, 0xBB, ..]) => Some('»'),
+            _ => None,
+        };
+        if let Some(escaped) = extra {
+            self.pos += 1 + escaped.len_utf8();
+            return Ok(escaped);
+        }
+        self.scan_string_escape()
+            .map_err(|error| error.with_position(start + 1))
     }
 
     fn peek(&self, offset: usize) -> Option<u8> {
@@ -284,73 +476,68 @@ impl Lexer {
                 self.pos += len;
                 continue;
             }
-            // Escape sequence
-            self.pos += 1;
-            if self.pos >= self.src.len() {
-                return Err(lex_error("S0101", "unterminated string literal"));
-            }
-            let esc = self.src[self.pos];
-            self.pos += 1;
-
-            match esc {
-                b'"' => result.push('"'),
-                b'\'' => result.push('\''),
-                b'\\' => result.push('\\'),
-                b'/' => result.push('/'),
-                b'b' => result.push('\u{08}'),
-                b'f' => result.push('\u{0C}'),
-                b'n' => result.push('\n'),
-                b'r' => result.push('\r'),
-                b't' => result.push('\t'),
-                b'u' => {
-                    if self.pos + 4 > self.src.len() {
-                        return Err(lex_error("S0104", "invalid unicode escape: too short"));
-                    }
-                    let hex = std::str::from_utf8(&self.src[self.pos..self.pos + 4])
-                        .map_err(|_| lex_error("S0104", "invalid unicode escape"))?;
-                    let r = u32::from_str_radix(hex, 16).map_err(|_| {
-                        lex_error("S0104", &format!("invalid unicode escape: \\u{hex}"))
-                    })?;
-                    self.pos += 4;
-
-                    // Handle UTF-16 surrogate pairs
-                    if (0xD800..=0xDBFF).contains(&r)
-                        && self.pos + 6 <= self.src.len()
-                        && self.src[self.pos] == b'\\'
-                        && self.src[self.pos + 1] == b'u'
-                        && let Ok(hex2) = std::str::from_utf8(&self.src[self.pos + 2..self.pos + 6])
-                        && let Ok(r2) = u32::from_str_radix(hex2, 16)
-                        && (0xDC00..=0xDFFF).contains(&r2)
-                    {
-                        let cp = 0x10000 + (r - 0xD800) * 0x400 + (r2 - 0xDC00);
-                        if let Some(ch) = char::from_u32(cp) {
-                            result.push(ch);
-                            self.pos += 6;
-                            continue;
-                        }
-                    }
-                    if let Some(ch) = char::from_u32(r) {
-                        result.push(ch);
-                    } else {
-                        return Err(lex_error(
-                            "D3140",
-                            &format!("invalid Unicode codepoint: \\u{r:04X}"),
-                        ));
-                    }
-                }
-                _ => {
-                    // The reference attaches the offending character, not
-                    // the backslash (`token: currentChar`, jsonata 2.2.2
-                    // jsonata.js:5983).
-                    return Err(lex_error(
-                        "S0103",
-                        &format!("invalid escape sequence: \\{}", esc as char),
-                    )
-                    .with_token((esc as char).to_string()));
-                }
-            }
+            result.push(self.scan_string_escape()?);
         }
         Err(lex_error("S0101", "unterminated string literal"))
+    }
+
+    fn scan_string_escape(&mut self) -> Result<char, JsonataError> {
+        self.pos += 1; // consume backslash
+        let len = char_len_at(&self.src, self.pos);
+        if len == 0 {
+            return Err(lex_error("S0101", "unterminated string literal"));
+        }
+        let escaped =
+            std::str::from_utf8(&self.src[self.pos..self.pos + len]).unwrap_or("\u{FFFD}");
+        self.pos += len;
+
+        match escaped {
+            "\"" => Ok('"'),
+            "'" => Ok('\''),
+            "\\" => Ok('\\'),
+            "/" => Ok('/'),
+            "b" => Ok('\u{08}'),
+            "f" => Ok('\u{0C}'),
+            "n" => Ok('\n'),
+            "r" => Ok('\r'),
+            "t" => Ok('\t'),
+            "u" => self.scan_unicode_escape(),
+            _ => {
+                // The reference attaches the offending character, not the
+                // backslash (token: currentChar, jsonata 2.2.2).
+                Err(
+                    lex_error("S0103", &format!("invalid escape sequence: \\{escaped}"))
+                        .with_token(escaped),
+                )
+            }
+        }
+    }
+
+    fn scan_unicode_escape(&mut self) -> Result<char, JsonataError> {
+        if self.pos + 4 > self.src.len() {
+            return Err(lex_error("S0104", "invalid unicode escape: too short"));
+        }
+        let hex = std::str::from_utf8(&self.src[self.pos..self.pos + 4])
+            .map_err(|_| lex_error("S0104", "invalid unicode escape"))?;
+        let r = unicode_escape_value(hex)
+            .ok_or_else(|| lex_error("S0104", &format!("invalid unicode escape: \\u{hex}")))?;
+        self.pos += 4;
+
+        // Handle UTF-16 surrogate pairs.
+        if (0xD800..=0xDBFF).contains(&r)
+            && self.src[self.pos..].starts_with(b"\\u")
+            && let Some(hex2) = self.src.get(self.pos + 2..self.pos + 6)
+            && let Ok(hex2) = std::str::from_utf8(hex2)
+            && let Some(r2) = unicode_escape_value(hex2)
+            && (0xDC00..=0xDFFF).contains(&r2)
+            && let Some(combined) = char::from_u32(0x10000 + (r - 0xD800) * 0x400 + (r2 - 0xDC00))
+        {
+            self.pos += 6;
+            return Ok(combined);
+        }
+
+        char::from_u32(r)
+            .ok_or_else(|| lex_error("D3140", &format!("invalid Unicode codepoint: \\u{r:04X}")))
     }
 
     fn scan_number(&mut self, start_pos: usize) -> Result<Token, JsonataError> {
@@ -407,6 +594,13 @@ impl Lexer {
     }
 }
 
+fn unicode_escape_value(hex: &str) -> Option<u32> {
+    hex.bytes()
+        .all(|byte| byte.is_ascii_hexdigit())
+        .then(|| u32::from_str_radix(hex, 16).ok())
+        .flatten()
+}
+
 /// The bytes that end an identifier run — the whitespace the lexer skips
 /// plus every single-character operator.
 ///
@@ -416,10 +610,6 @@ impl Lexer {
 /// spells the same rule as `' \t\n\r\v'.indexOf(ch) > -1 ||
 /// operators.hasOwnProperty(ch)` in its `tokenizer`, over the identical
 /// character set.
-///
-/// `pub(crate)` because the formatter's comment scan has to agree with it
-/// byte for byte: approximating the boundary let a `/*` inside a quoted
-/// name be lifted out as a comment (jsntrs-5xh).
 pub(crate) fn is_stop_char(ch: u8) -> bool {
     matches!(
         ch,
@@ -530,6 +720,8 @@ mod tests {
                     | TokenType::String
                     | TokenType::Number
                     | TokenType::Value
+                    | TokenType::Regex
+                    | TokenType::TemplateEnd
                     | TokenType::RBracket
                     | TokenType::RBrace
                     | TokenType::RParen
@@ -610,6 +802,43 @@ mod tests {
         // U+1F600 (grinning face) = \uD83D\uDE00
         let toks = lex_all(r#""\uD83D\uDE00""#);
         assert_eq!(toks[0].value, "\u{1F600}");
+    }
+
+    #[test]
+    fn template_tokens_distinguish_expression_and_text() {
+        let source = r#"«é\{ {{"x": <<{2 / 1}>>}} {/a{2}/}» / 2"#;
+        let actual: Vec<_> = lex_all(source)
+            .into_iter()
+            .map(|tok| (tok.typ, tok.value, tok.pos))
+            .collect();
+        let expected = [
+            (TokenType::TemplateStart, "«", 0),
+            (TokenType::TemplateText, "é{ ", 2),
+            (TokenType::TemplateExprStart, "{", 7),
+            (TokenType::LBrace, "{", 8),
+            (TokenType::String, "x", 9),
+            (TokenType::Colon, ":", 12),
+            (TokenType::TemplateStart, "<<", 14),
+            (TokenType::TemplateExprStart, "{", 16),
+            (TokenType::Number, "2", 17),
+            (TokenType::Slash, "/", 19),
+            (TokenType::Number, "1", 21),
+            (TokenType::TemplateExprEnd, "}", 22),
+            (TokenType::TemplateEnd, ">>", 23),
+            (TokenType::RBrace, "}", 25),
+            (TokenType::TemplateExprEnd, "}", 26),
+            (TokenType::TemplateText, " ", 27),
+            (TokenType::TemplateExprStart, "{", 28),
+            (TokenType::Regex, "", 29),
+            (TokenType::TemplateExprEnd, "}", 35),
+            (TokenType::TemplateEnd, "»", 36),
+            (TokenType::Slash, "/", 39),
+            (TokenType::Number, "2", 41),
+        ];
+        assert_eq!(
+            actual,
+            expected.map(|(typ, value, pos)| (typ, value.into(), pos))
+        );
     }
 
     #[test]

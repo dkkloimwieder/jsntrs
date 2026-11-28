@@ -1,32 +1,46 @@
 # CLAUDE.md
 
-Guidance for Claude Code sessions in this repo.
+Project guide for agents working in this repository.
 
 ## What this is
 
-**jsntrs** is a JSONata 2.x query and transformation engine in Rust
-(`crates/jsntrs`), building native and WASM. It began as a port of
-**gnata**, a Go implementation of JSONata; the Go code is *not* in this
-repo — it lives in the original combined repository
-(github.com/dkkloimwieder/gnata), which also retains the full development
-history. `docs/spec.md` is the behavioral contract distilled from it. The
-port is feature-complete: all 3,092 conformance cases pass, and
-`tests/conformance.rs` asserts zero failures, zero skips, and the exact
-case count (bump `EXPECTED_CASE_TOTAL` when adding cases).
+jsntrs is a JSONata 2.x query and transformation engine in Rust
+(`crates/jsntrs`). It builds for native targets and WebAssembly. It began as
+a port of gnata, a Go implementation of JSONata. The Go code and original
+development history live in the [gnata repository](https://github.com/dkkloimwieder/gnata).
+
+The conformance harness requires all 3,163 cases to run and pass.
+When you add cases, update `EXPECTED_CASE_TOTAL` in
+`crates/jsntrs/tests/conformance.rs` by the number of cases you add.
+See [the behavior catalog](docs/behaviors.md) and
+[the sequence rules](docs/sequence-and-keep-array.md) for known language gaps.
 
 ## Commands (run at the workspace root)
 
+The minimum supported Rust version is 1.100. The toolchain file selects
+stable Rust, Clippy, and rustfmt. Run `rustup update stable` to install
+the current stable release.
+All Rust packages enable Clippy's pedantic group. CI treats warnings as errors.
+CI runs Clippy and the command-line tests in each standalone Rust benchmark package.
+
 ```sh
-cargo test --workspace                             # all tests; conformance gate is strict
-cargo clippy --workspace --release --all-targets   # budget: 0 warnings, 0 errors — do not add any
-                                                   # (`grep -cE '^warning: |^error'` prints 0; with warnings
-                                                   #  present it reads high by one per-target summary line)
-cargo fmt --all --check                            # must stay clean
-cargo bench -p jsntrs                              # criterion; skips missing bench/ fixtures
-cargo check -p jsntrs --target wasm32-unknown-unknown --no-default-features --features regex-lite
+cargo test --locked --workspace
+cargo build --locked --workspace --release
+cargo clippy --locked --workspace --release --all-targets -- -D warnings
+cargo clippy --locked --workspace --release --all-targets --all-features -- -D warnings
+cargo clippy --locked --manifest-path crates/jsntrs/fuzz/Cargo.toml --bins -- -D warnings
+cargo fmt --all --check
+cargo fmt --manifest-path crates/jsntrs/fuzz/Cargo.toml --all --check
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --all-features --no-deps
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --all-features --no-deps --document-private-items
+cargo bench -p jsntrs                              # Criterion skips missing fixtures
+rustup target add wasm32-unknown-unknown
+cargo clippy --locked -p jsntrs --release --target wasm32-unknown-unknown --no-default-features --features regex-lite --lib -- -D warnings
+cargo build --locked -p jsntrs --release --target wasm32-unknown-unknown --no-default-features --features regex-lite
 ./scripts/build-wasm.sh                            # optimized WASM build → pkg/
 python3 -m http.server 8000                        # then open /playground.html
-cd crates/jsntrs && cargo fuzz build               # nightly; fuzz/ is its own workspace
+cd crates/jsntrs && cargo +nightly fuzz build
 ```
 
 ## Repo layout
@@ -48,9 +62,11 @@ cd crates/jsntrs && cargo fuzz build               # nightly; fuzz/ is its own w
 - **AST**: index-based arena (`AstArena` = `Vec<Expr>` + `NodeId(u32)`), built
   by a hand-written Pratt parser; `process_ast` flattens `.` chains into paths
   and marks tail calls. `Expression` wraps the arena in an `Arc`: `Send + Sync`,
-  cheap to clone — compile once, evaluate from any thread.
-- **`Value`**: compact 32-byte enum (`assert!(size <= 32)` in `value.rs`); the
-  size is load-bearing (Rc-wrapping experiments that grew it regressed
+  cheap to clone — compile once, evaluate from any thread. Lambdas and transforms
+  retain the arena that owns their function body so calls through `$eval` can
+  use node IDs from the defining expression.
+- **`Value`**: an enum with a tested 32-byte upper bound (see `value.rs`).
+  Its size affects performance (Rc-wrapping experiments that grew it regressed
   benchmarks 12–40%). Strings are `CompactString` (inline
   ≤24 bytes; beat `Rc<str>` on cache locality in A/B tests), arrays/objects are
   `Rc<[Value]>` / `Rc<ObjectMap>` with copy-on-write via `Rc::make_mut`,
@@ -59,12 +75,20 @@ cd crates/jsntrs && cargo fuzz build               # nightly; fuzz/ is its own w
 - **`Sequence`**: internal-only `Value` variant carrying the
   `keep_singleton` flag. `eval()` collapses it at the API
   boundary; it must never reach users.
-- **`Environment`**: `Rc` parent chain with `RefCell` bindings and a small
-  cache for non-local lookups; carries the shared call counter and an
-  `Arc<AtomicBool>` cancellation flag.
-- **Errors**: hand-rolled `JsonataError { code, token, value, message, position }` with
-  JSONata spec codes; `Result` everywhere. Panics only for documented caller
-  bugs (e.g. foreign `NodeId` in `AstArena::get`).
+- `Environment` pairs a lexical scope with the call counter and cancellation
+  flag for the current evaluation. Scopes hold bindings and link to their parents.
+  A returned function keeps the bindings from its definition and uses the limits
+  of the evaluation that calls it. The per-thread registry in
+  `evaluator/closure_scopes.rs` releases captured scopes when public environments
+  and exported functions can no longer reach them. At interpreter scope exit,
+  it can release self-bound lambdas early when the scope owns every alias. The
+  trampoline checks again after releasing a tail-call target. Live aliases,
+  descendant scopes, and other captures use boundary tracing.
+  Dropping an independently exported lambda can release its sole captured scope
+  without tracing live functions.
+- `JsonataError` carries the code, token, value, message, and position.
+  See `docs/behaviors.md` §2.0 for the origin and status of the codes.
+  The evaluator returns errors through `Result`.
 - **Recursion**: tail calls run through a trampoline over a `TailCall` value
   (max iterations = max call depth × 10,000); other deep recursion is covered
   by `stacker::maybe_grow` on native targets (wasm cannot grow its stack).
@@ -97,10 +121,9 @@ jsntrs implements **JSONata as specified**. jsonata-js is evidence of what
 a behavior is meant to be — never the authority. It has real bugs, and
 reproducing one is a defect, not conformance. Authority, in order:
 
-1. The JSONata language documentation (jsonata.org). Note it publishes
-   **no error-code page** — only six codes appear anywhere in it, and only
-   S0217 as a language rule. See `docs/behaviors.md` §2.0 before treating
-   any code as specified.
+1. The JSONata language documentation (jsonata.org). See
+   [the error-code provenance](docs/behaviors.md#20-what-the-specification-actually-requires-provenance)
+   before treating a code as specified.
 2. XPath 3.1 F&O for the picture-string builtins — §4.7.3 picture rules,
    §4.7.4 `analyse`, §4.7.5 formatting for `$formatNumber`, plus
    `format-integer` and `format-dateTime`.
@@ -116,14 +139,11 @@ own suite, so a green run does **not** prove spec-correctness: where an
 inherited case pins an implementation artifact, re-derive the expectation
 from the spec and change the case.
 
-Error **tokens** are not part of the contract. The documentation specifies
-error *codes*; it nowhere says an error must carry a token, and the two it
-shows sit inside "for example" illustrations. The fixtures' tokens are the
-reference parser's internals — S0217's is an AST node type (`path`, `binary`,
-`condition`, `unary`, `function`), which the language has no notion of. The
-engine still attaches tokens and they should stay accurate, but
-`tests/conformance.rs` reports a difference instead of failing on one, and no
-new token expectation should be added to a case.
+The test harness enforces the error codes in fixtures and reports token
+differences as advisory. Error tokens are optional. For example, the
+reference parser can report an AST node type such as `path` or `function`
+for `S0217`. Keep the tokens the engine emits accurate. Leave token
+expectations out of new cases.
 
 When you change an inherited case, say so in the case — add a `divergence`
 note giving the reason and the spec citation:
@@ -184,7 +204,8 @@ combined repo's tracker — do not rename them.
 
 ## References
 
-- `docs/spec.md` — authoritative behavioral spec (derived from the Go code)
+- `docs/spec.md` describes the Go implementation and records known differences
+  in jsntrs.
 - `docs/sequence-and-keep-array.md` — sequences, singleton collapse and the
   `[]` flag, derived from the language documentation with every rule quoted;
   ranks **above** `docs/spec.md`, and names the rules jsntrs does not yet obey
@@ -193,10 +214,8 @@ combined repo's tracker — do not rename them.
 - `docs/rust-migration-plan.md` — **historical**: the original plan; several
   decisions changed during implementation. Where it disagrees with the code
   or this file, the code wins.
-- `docs/*.md` cite the Go reference implementation by filename (`gnata.go`,
-  `internal/…`) and sometimes by absolute path; those files live in the
-  original gnata repo, not here.
-- Test suite: `testdata/groups/` (176 groups) + `testdata/datasets/`
+- Go source references in `docs/` use paths relative to the gnata repository.
+- Test suite: `testdata/groups/` (179 groups) + `testdata/datasets/`
 - `testdata/oracles/` holds recorded answers from another engine as
   evidence for a builtin; the harness does not read it
 - Benchmarks: `bench/README.md` (engines, methodology, fixture regeneration)

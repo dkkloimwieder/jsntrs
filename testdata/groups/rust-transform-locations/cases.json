@@ -1,0 +1,70 @@
+[
+  {
+    "expr": "$ ~> | children[id = 'b'] | {'selected': true} |",
+    "data": {"children": [{"id": "a"}, {"id": "b"}]},
+    "result": {"children": [{"id": "a"}, {"id": "b", "selected": true}]}
+  },
+  {
+    "expr": "$ ~> | right | {'value': 2} |",
+    "data": {"left": {"value": 1}, "right": {"value": 1}},
+    "result": {"left": {"value": 1}, "right": {"value": 2}}
+  },
+  {
+    "expr": "$ ~> | $ | {'copy': true} |",
+    "data": {"value": 1},
+    "result": {"value": 1, "copy": true}
+  },
+  {
+    "expr": "$ ~> | missing | {'copy': true} |",
+    "data": {"value": 1},
+    "result": {"value": 1}
+  },
+  {
+    "expr": "$ ~> | $$.child | {'selected': true} |",
+    "data": {"child": {"id": 1}},
+    "code": "D1014"
+  },
+  {
+    "expr": "($original := child; $ ~> | $original | {'selected': true} |)",
+    "data": {"child": {"id": 1}},
+    "code": "D1014"
+  },
+  {
+    "expr": "$ ~> | {'id': child.id} | {'selected': true} |",
+    "data": {"child": {"id": 1}},
+    "code": "D1014"
+  },
+  {
+    "expr": "$ ~> | [$lookup($, 'child'), $$.child] | {'selected': true} |",
+    "data": {"child": {"id": 1}},
+    "code": "D1014"
+  },
+  {
+    "expr": "$ ~> | function() { 1 } | {'selected': true} |",
+    "data": {},
+    "code": "D1014"
+  },
+  {
+    "expr": "$ ~> | [child, $uppercase] | {'selected': true} |",
+    "data": {"child": {"id": 1}},
+    "code": "D1014"
+  },
+  {
+    "expr": "($select := function($doc) { $doc.child }; $ ~> | $select($) | {'count': count + 1} |)",
+    "data": {"child": {"count": 2}},
+    "result": {"child": {"count": 3}}
+  },
+  {
+    "expr": "($original := $; $after := $ ~> | child | {'id': 2} |; [$original.child.id, $after.child.id])",
+    "data": {"child": {"id": 1}},
+    "result": [1, 2]
+  },
+  {
+    "expr": "($item := {'n': 1}; {'a': $item, 'b': $item} ~> |a|{'n': 2}|)",
+    "result": {"a": {"n": 2}, "b": {"n": 1}}
+  },
+  {
+    "expr": "($item := {'n': 1}; [$item, $item] ~> |$[0]|{'n': 2}|)",
+    "result": [{"n": 2}, {"n": 1}]
+  }
+]

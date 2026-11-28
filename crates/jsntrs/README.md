@@ -2,11 +2,10 @@
 
 A [JSONata](https://jsonata.org) 2.x query and transformation engine for
 Rust, ported from [gnata](https://github.com/recolabs/gnata), a Go
-implementation of JSONata. It passes all
-1,733 cases of the ported JSONata conformance suite, preserves the
-reference implementation's semantics (`undefined` vs `null`, sequence
-collapsing, insertion-ordered objects, ECMAScript number formatting), and
-compiles to a compact WebAssembly module.
+implementation of JSONata. The crate passes the project's conformance suite
+on both regex backends and compiles to WebAssembly. You can use either
+`«Hello {name}»` or `<<Hello {name}>>` to build a string from input data.
+[JSONata template strings](https://docs.jsonata.org/other-operators)
 
 ## Quick start
 
@@ -21,30 +20,34 @@ fn main() -> Result<(), jsntrs::JsonataError> {
             {"Product": [{"Price": 21.5, "Quantity": 1}]}
         ]
     }"#)?;
-    println!("{}", result.stringify(false)?); // 90.5
+    assert_eq!(result.as_f64(), Some(90.5));
     Ok(())
 }
 ```
 
 A compiled `Expression` is `Send + Sync` and cheap to `Clone` (the AST is
 shared), so compile once and evaluate many times — including from multiple
-threads. If you already have a parsed [`Value`], use `evaluate_value` to
+threads. If you already have a parsed `Value`, use `evaluate_value` to
 skip JSON parsing.
 
 ## Custom functions
 
 ```rust
 use std::sync::Arc;
-use jsntrs::{CustomFunc, Expression, Value, new_custom_env};
+use jsntrs::{CustomFunc, Expression, JsonataError, Value, new_custom_env};
 
-let double: CustomFunc = Arc::new(|args, _focus| {
-    let n = args.first().and_then(Value::as_f64).unwrap_or(0.0);
-    Ok(Value::Number(n * 2.0))
-});
-
-let env = new_custom_env(&[("double".into(), double)]);
-let expr = Expression::compile("$double(21)")?;
-let result = expr.evaluate_with_env(&Value::Undefined, &env)?;
+fn main() -> Result<(), JsonataError> {
+    let double: CustomFunc = Arc::new(|args, _focus| {
+        let n = args.first().and_then(Value::as_f64)
+            .ok_or_else(|| JsonataError::new("T0410", "double expects a number"))?;
+        Ok(Value::Number(n * 2.0))
+    });
+    let env = new_custom_env(&[("double".into(), double)]);
+    let expr = Expression::compile("$double(21)")?;
+    let result = expr.evaluate_with_env(&Value::Undefined, &env)?;
+    assert_eq!(result.as_f64(), Some(42.0));
+    Ok(())
+}
 ```
 
 See [`examples/`](examples/) for variables, error handling, streaming
@@ -55,23 +58,25 @@ evaluation, and more.
 | Feature | Default | Purpose |
 |---|---|---|
 | `regex` | yes | Full Unicode regex backend (RE2 semantics, no backtracking) |
-| `regex-lite` | no | Lighter regex backend; shrinks WASM builds by ~700 KB (1.3 MB → 579 KB in this repo's build) |
-| `mimalloc-alloc` | yes | Links mimalloc and sets it as the global allocator in the bundled `jsntrs-bench` binary; a library cannot set a consumer's allocator |
+| `regex-lite` | no | Smaller regex engine for WebAssembly builds. |
+| `bench-bin` | no | Builds the `jsntrs-bench` command-line benchmark. |
+| `mimalloc-alloc` | no | Selects mimalloc as the global allocator for the native `jsntrs-bench` binary. Enable it with `bench-bin`. |
+| `dhat-heap` | no | Builds the native `jsntrs-dhat` heap profiler. |
+| `internals` | no | Exposes unstable interfaces for repository tests and tools. |
 
 At least one regex backend must be enabled; if both are, `regex` takes
 precedence. To use `regex-lite`, disable default features and re-enable what
 you need:
 
 ```toml
-jsntrs = { version = "0.1", default-features = false, features = ["regex-lite", "mimalloc-alloc"] }
+jsntrs = { version = "0.1", default-features = false, features = ["regex-lite"] }
 ```
 
 ## WebAssembly
 
 The crate builds for `wasm32-unknown-unknown` and ships `wasm-bindgen`
 bindings (compile, evaluate, format, highlight) in its `wasm` module.
-Combined with `regex-lite` and `wasm-opt`, the optimized module is a small
-fraction of the size of the equivalent Go/TinyGo build.
+The repository's `scripts/build-wasm.sh` builds with `regex-lite`, optimizes the module with `wasm-opt`, and reports its size.
 
 ## Performance
 
@@ -93,13 +98,14 @@ repository.
 - `undefined` and `null` are distinct: `undefined = undefined` is `false`,
   `null = null` is `true`
 - Object key insertion order is preserved through all operations
-- Number formatting matches JavaScript's `Number.toString()`
-- Tail calls are trampolined — deep recursion cannot overflow the stack
+- JSON output uses JavaScript's `Number.toString()` digits for finite numbers. The JSONata `$string` cast rounds non-integers to 15 significant digits.
+- Tail-recursive calls run in a loop. Other recursive calls count toward the evaluator's depth limit.
 - Regex uses finite-automaton semantics (no catastrophic backtracking)
 
 ## Minimum supported Rust version
 
-Rust 1.88 (edition 2024 plus let-chains).
+The crate requires Rust 1.100 or later. CI checks compatibility with 1.100.0
+and runs tests and Clippy on current stable Rust.
 
 ## License
 

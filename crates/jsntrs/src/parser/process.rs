@@ -3,13 +3,13 @@
 //! Transforms the raw Pratt-parsed tree into a form suitable for evaluation:
 //! - Flattens nested binary(".") nodes into Path nodes with steps vectors.
 //! - Propagates KeepSingletonArray when any step has keep_array=true.
-//! - Attaches group expressions from path-step binary("{") to the path.
+//! - Keeps a path's final group separate from any following path.
 //! - Marks tail-call positions in lambda bodies for TCO.
 //! - Recursively processes all child nodes.
 //!
 //! Direct port of Go `internal/parser/process.go` and `internal/parser/tailcall.go`.
 
-use super::ast::{AstArena, BinaryOp, Expr, GroupExpr, NodeId, push_children};
+use super::ast::{AstArena, BinaryOp, Expr, GroupExpr, NodeId, TemplatePart, push_children};
 use crate::error::JsonataError;
 
 /// Check if a path step (or any node in its LHS chain) has keep_array set.
@@ -33,6 +33,9 @@ fn step_has_keep_array(arena: &AstArena, step: NodeId) -> bool {
                 keep_array: true, ..
             }
             | Expr::Block {
+                keep_array: true, ..
+            }
+            | Expr::Template {
                 keep_array: true, ..
             }
             | Expr::Unary {
@@ -83,9 +86,8 @@ thread_local! {
 /// Run the post-processing pass over a parsed AST.
 /// Call this after `Parser::parse()` and before evaluation.
 ///
-/// Also precomputes the [`static_flags`] side table for the processed tree,
-/// so the evaluator can read per-node properties (parent refs, focus/index
-/// bindings, group-binding uses) without re-walking subtrees.
+/// Records which nodes use parent references, focus bindings, index bindings,
+/// or group bindings. The evaluator reads these flags during evaluation.
 ///
 /// # Errors
 /// Returns a `JsonataError` if the AST contains structural issues, or
@@ -130,8 +132,21 @@ fn process_node_undecorated(arena: &mut AstArena, node: NodeId) -> Result<NodeId
     }
     #[cfg(target_arch = "wasm32")]
     {
+        // A grouped dot needs both path and group evaluation frames.
+        let frames = if matches!(
+            arena.try_get(node),
+            Some(Expr::Binary {
+                op: BinaryOp::Dot,
+                group: Some(_),
+                ..
+            })
+        ) {
+            2
+        } else {
+            1
+        };
         let depth = PROCESS_DEPTH.with(|d| {
-            let v = d.get() + 1;
+            let v = d.get() + frames;
             d.set(v);
             v
         });
@@ -143,7 +158,7 @@ fn process_node_undecorated(arena: &mut AstArena, node: NodeId) -> Result<NodeId
         } else {
             process_node_inner(arena, node)
         };
-        PROCESS_DEPTH.with(|d| d.set(d.get() - 1));
+        PROCESS_DEPTH.with(|d| d.set(d.get() - frames));
         result
     }
 }
@@ -215,8 +230,30 @@ fn process_node_inner(arena: &mut AstArena, node: NodeId) -> Result<NodeId, Json
             }
             Ok(node)
         }
-        Expr::Grouped { expr, .. } => {
+        Expr::Template { mut parts, .. } => {
+            for part in &mut parts {
+                if let TemplatePart::Expr { node, .. } = part
+                    && !node.is_empty()
+                {
+                    *node = process_node(arena, *node)?;
+                }
+            }
+            if let Expr::Template { parts: stored, .. } = arena.get_mut(node) {
+                *stored = parts;
+            }
+            Ok(node)
+        }
+        Expr::Grouped { expr, group, .. } => {
             let new_expr = process_node(arena, expr)?;
+            // A standalone indexed template becomes a tuple path. Attach
+            // the group before that path discards its index bindings.
+            if matches!(arena.get(expr), Expr::Template { index: Some(_), .. })
+                && let Expr::Path { group: stored, .. } = arena.get_mut(new_expr)
+            {
+                *stored = Some(group);
+                process_group(arena, new_expr)?;
+                return Ok(new_expr);
+            }
             if let Expr::Grouped { expr: e, .. } = arena.get_mut(node) {
                 *e = new_expr;
             }
@@ -478,6 +515,12 @@ fn wrap_decorated_step(arena: &mut AstArena, node: NodeId) -> Result<NodeId, Jso
             }
             (*keep_array, *pos)
         }
+        Expr::Template {
+            index: Some(_),
+            keep_array,
+            pos,
+            ..
+        } => (*keep_array, *pos),
         Expr::Wildcard {
             keep_array: true,
             pos,
@@ -530,64 +573,63 @@ fn process_group(arena: &mut AstArena, node: NodeId) -> Result<(), JsonataError>
 
 /// Flatten a binary(".") node into a Path node.
 fn process_dot_binary(arena: &mut AstArena, node: NodeId) -> Result<NodeId, JsonataError> {
-    // Collect the steps together with any group-by attached to a dot node
-    // in the chain: `{` binds looser than `.`, so `a.b{"k": $}.c` parses
-    // with the group on the *inner* dot. Like jsonata-js, every group in a
-    // chain hoists onto the flattened path and applies once, to the result
-    // of the whole path (jsntrs-5lw.3).
+    let Expr::Binary {
+        lhs,
+        rhs,
+        group,
+        pos,
+        ..
+    } = arena.get(node)
+    else {
+        unreachable!("only dot binaries are converted to paths");
+    };
+    let (lhs, rhs, mut group, pos) = (*lhs, *rhs, group.clone(), *pos);
     let mut steps = Vec::new();
-    let mut chain_group = None;
-    collect_path_steps(arena, node, &mut steps, &mut chain_group)?;
-
-    let pos = arena.get(node).pos();
+    collect_path_steps(arena, lhs, &mut steps)?;
+    collect_path_steps(arena, rhs, &mut steps)?;
 
     // Check for KeepSingletonArray propagation.
     // Any step (or a subscript step's left chain) with keep_array=true
     // forces the entire path to preserve singletons as arrays.
     let mut keep_singleton = false;
     for &step in &steps {
-        if step_has_keep_array(arena, step) {
+        if !is_reduce_boundary(arena, step) && step_has_keep_array(arena, step) {
             keep_singleton = true;
             break;
         }
     }
 
     // Process group-by key/value pairs so nested dot expressions within them are resolved.
-    let processed_group = if let Some(mut g) = chain_group {
+    if let Some(g) = &mut group {
         for pair in &mut g.pairs {
             pair[0] = process_node(arena, pair[0])?;
             pair[1] = process_node(arena, pair[1])?;
         }
-        Some(g)
-    } else {
-        None
-    };
+    }
 
     // Reuse the node slot by replacing it with a Path.
     *arena.get_mut(node) = Expr::Path {
         steps,
         keep_singleton_array: keep_singleton,
-        group: processed_group,
+        group,
         pos,
     };
 
     Ok(node)
 }
 
-/// Recursively collect steps from nested binary(".") nodes, hoisting any
-/// group-by found on a dot node into `group` (S0210 if the chain carries
-/// more than one).
+/// Collect ungrouped dot steps. A grouped prefix ends its own path, so it
+/// remains a single step of the path that follows it.
 fn collect_path_steps(
     arena: &mut AstArena,
     node: NodeId,
     steps: &mut Vec<NodeId>,
-    group: &mut Option<GroupExpr>,
 ) -> Result<(), JsonataError> {
     if let Expr::Binary {
         op: BinaryOp::Dot,
         lhs,
         rhs,
-        group: dot_group,
+        group: None,
         ..
     } = arena.get(node)
     {
@@ -595,28 +637,17 @@ fn collect_path_steps(
         // (set by the parser's @ and # LED handlers), not on Binary "."
         // nodes. No propagation needed here.
         let (lhs, rhs) = (*lhs, *rhs);
-        let dot_group = dot_group.clone();
-        if let Some(g) = dot_group {
-            if group.is_some() {
-                // The parser's own check only sees groups on one node
-                // (`a.b{...}{...}`); a chain spreads them over several.
-                return Err(JsonataError::new(
-                    "S0210",
-                    "each step can only have one grouping expression",
-                ));
-            }
-            *group = Some(g);
-        }
-        collect_path_steps(arena, lhs, steps, group)?;
-        collect_path_steps(arena, rhs, steps, group)?;
+        collect_path_steps(arena, lhs, steps)?;
+        collect_path_steps(arena, rhs, steps)?;
         return Ok(());
     }
 
     // Leaf step — process it.
     let processed = process_node(arena, node)?;
 
-    // If the processed node is itself a Path, splice its steps.
-    if let Expr::Path { steps: ps, .. } = arena.get(processed) {
+    if let Expr::Path { steps: ps, .. } = arena.get(processed)
+        && !is_reduce_boundary(arena, processed)
+    {
         let ps = ps.clone();
         steps.extend(ps);
         return Ok(());
@@ -643,6 +674,29 @@ fn collect_path_steps(
 
     steps.push(processed);
     Ok(())
+}
+
+/// Whether a processed expression ends in a reduction. A single decorated
+/// name can carry its group on the step inside a synthetic path.
+pub(crate) fn is_reduce_boundary(arena: &AstArena, node: NodeId) -> bool {
+    if node.is_empty() {
+        return false;
+    }
+    match arena.get(node) {
+        Expr::Name { group, .. }
+        | Expr::Variable { group, .. }
+        | Expr::Function { group, .. }
+        | Expr::Binary { group, .. }
+        | Expr::Unary { group, .. } => group.is_some(),
+        Expr::Grouped { .. } | Expr::Path { group: Some(_), .. } => true,
+        Expr::Path {
+            steps, group: None, ..
+        } => matches!(
+            steps.as_slice(),
+            [step] if matches!(arena.get(*step), Expr::Name { group: Some(_), .. })
+        ),
+        _ => false,
+    }
 }
 
 // ── Tail-call optimization marking ──────────────────────────────────
@@ -704,7 +758,7 @@ fn mark_tail_position(arena: &mut AstArena, node: NodeId) {
 
 // ── Static property flags ───────────────────────────────────────────
 
-/// Fill the arena's [`static_flags`] side table for every node reachable
+/// Fill the arena's [`static_flags`](super::ast::static_flags) side table for every node reachable
 /// from `root`, bottom-up (children before parents), so the evaluator reads
 /// a byte per query instead of re-walking subtrees per evaluation.
 ///
@@ -760,6 +814,8 @@ fn compute_static_flags(arena: &mut AstArena, root: NodeId) {
                 | Expr::Sort { focus: Some(_), .. }
                 | Expr::Block { index: Some(_), .. }
                 | Expr::Block { focus: Some(_), .. }
+                | Expr::Template { index: Some(_), .. }
+                | Expr::Template { focus: Some(_), .. }
         );
         if own_binding {
             flags |= f::INDEX_BINDING;
@@ -964,7 +1020,7 @@ fn check_parent_context(arena: &AstArena, root: NodeId) -> Result<(), JsonataErr
         {
             continue;
         }
-        push_parent_context_children(expr, navigating, &mut stack);
+        push_parent_context_children(arena, expr, navigating, &mut stack);
         if let Expr::Parent { pos, .. } = expr
             && !navigating
         {
@@ -998,13 +1054,21 @@ fn push_group_pair_children(group: Option<&GroupExpr>, stack: &mut Vec<(NodeId, 
     clippy::too_many_lines,
     reason = "one arm per Expr variant: the position table is the point"
 )]
-fn push_parent_context_children(expr: &Expr, navigating: bool, stack: &mut Vec<(NodeId, bool)>) {
+fn push_parent_context_children(
+    arena: &AstArena,
+    expr: &Expr,
+    navigating: bool,
+    stack: &mut Vec<(NodeId, bool)>,
+) {
     match expr {
         Expr::Path { steps, group, .. } => {
             if let Some((first, rest)) = steps.split_first() {
                 stack.push((*first, navigating));
-                for &s in rest {
-                    stack.push((s, true));
+                let begins_with_group = is_reduce_boundary(arena, *first);
+                for (index, &step) in rest.iter().enumerate() {
+                    // The group object has no enclosing object of its own.
+                    // Later steps can navigate to its properties as usual.
+                    stack.push((step, index > 0 || !begins_with_group));
                 }
             }
             push_group_pair_children(group.as_ref(), stack);
@@ -1058,6 +1122,14 @@ fn push_parent_context_children(expr: &Expr, navigating: bool, stack: &mut Vec<(
         }
         Expr::Block { expressions, .. } => {
             stack.extend(expressions.iter().map(|&e| (e, navigating)));
+        }
+        Expr::Template { parts, .. } => {
+            stack.extend(
+                parts
+                    .iter()
+                    .filter_map(TemplatePart::expression)
+                    .map(|node| (node, navigating)),
+            );
         }
         Expr::Condition {
             condition,
@@ -1310,6 +1382,25 @@ mod tests {
             }
             other => panic!("expected Path, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn reduced_prefix_stays_separate_from_following_steps() {
+        let (arena, root) = parse_and_process(r#"a.b{"k": $}.k.c"#);
+        let Expr::Path {
+            steps, group: None, ..
+        } = arena.get(root)
+        else {
+            panic!("expected a path after the reduction");
+        };
+        let [prefix, key, field] = steps.as_slice() else {
+            panic!("expected a reduced prefix and two following steps");
+        };
+        assert!(
+            matches!(arena.get(*prefix), Expr::Path { steps, group: Some(_), .. } if steps.len() == 2)
+        );
+        assert!(matches!(arena.get(*key), Expr::Name { value, .. } if value == "k"));
+        assert!(matches!(arena.get(*field), Expr::Name { value, .. } if value == "c"));
     }
 
     #[test]

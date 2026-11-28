@@ -1055,10 +1055,13 @@ fn tape_walk(root: tape::Value<'_, '_>, segments: &[String]) -> Value {
 /// One path step on a single tape node (tape mirror of `path_step`).
 fn tape_path_step<'t, 'i>(segment: &str, tv: tape::Value<'t, 'i>) -> TapeStep<'t, 'i> {
     if let Some(obj) = tv.as_object() {
-        return match obj.get(segment) {
-            Some(child) => TapeStep::One(child),
-            None => TapeStep::Undefined,
-        };
+        // ObjectMap::insert keeps the last value for a repeated JSON key.
+        // The tape preserves every occurrence, including escaped spellings of the same key.
+        return obj
+            .iter()
+            .filter_map(|(key, value)| (key == segment).then_some(value))
+            .last()
+            .map_or(TapeStep::Undefined, TapeStep::One);
     }
     if let Some(arr) = tv.as_array() {
         let nodes: Vec<_> = (&arr).into_iter().collect();
@@ -1179,8 +1182,8 @@ mod tests {
             env.bind("$", input.clone());
         }
         let env = std::rc::Rc::new(env);
-        let full_result =
-            crate::evaluator::eval(&arena, root, &input, &env).expect("full eval failed");
+        let full_result = crate::evaluator::eval(&std::sync::Arc::new(arena), root, &input, &env)
+            .expect("full eval failed");
 
         (fast_result.to_json(), full_result.to_json(), hits)
     }

@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use crate::error::JsonataResult;
 use crate::evaluator::functions::FunctionValue;
-use crate::evaluator::{Environment, call_function};
+use crate::evaluator::{Environment, Lambda, call_function};
 use crate::parser::ast::{AstArena, BinaryOp, Expr, NodeId};
 use crate::value::{CompareOp, Value};
 
@@ -88,6 +88,31 @@ pub enum TemplatePiece {
     UppercaseField(String),
 }
 
+/// A template can inline calls only when their names resolve to the expected builtins.
+pub(super) fn concat_builtins_in_scope(
+    pieces: &[TemplatePiece],
+    lambda: &Lambda,
+    closure: &Environment,
+) -> bool {
+    pieces.iter().filter_map(template_builtin_name).all(|name| {
+        !lambda.params.iter().any(|param| param == name)
+            && matches!(
+                closure.lookup_binding(name),
+                Some(Value::Function(func)) if super::is_canonical_builtin(name, &func)
+            )
+    })
+}
+
+fn template_builtin_name(piece: &TemplatePiece) -> Option<&'static str> {
+    match piece {
+        TemplatePiece::Literal(_) | TemplatePiece::Field(_) => None,
+        TemplatePiece::StringifyField(_) => Some("string"),
+        TemplatePiece::SubstringField { .. } => Some("substring"),
+        TemplatePiece::LowercaseField(_) => Some("lowercase"),
+        TemplatePiece::UppercaseField(_) => Some("uppercase"),
+    }
+}
+
 /// Try to analyze a lambda body into a SimpleLambda for fast dispatch.
 pub fn analyze_lambda(params: &[String], body: NodeId, arena: &AstArena) -> Option<SimpleLambda> {
     let expr = arena.get(body);
@@ -115,9 +140,19 @@ pub fn analyze_lambda(params: &[String], body: NodeId, arena: &AstArena) -> Opti
     }
 }
 
-/// Check if a node is `$param` (variable reference matching a parameter name).
-fn is_param_ref(node: NodeId, arena: &AstArena, param: &str) -> bool {
-    matches!(arena.get(node), Expr::Variable { name, .. } if name == param)
+/// Return a named variable reference without context or path decorations.
+fn plain_variable_name(arena: &AstArena, node: NodeId) -> Option<&str> {
+    match arena.get(node) {
+        Expr::Variable {
+            name,
+            group: None,
+            keep_array: false,
+            focus: None,
+            index: None,
+            ..
+        } if !name.is_empty() => Some(name.as_str()),
+        _ => None,
+    }
 }
 
 /// Check if `node` is the path `$param.field` and return the field name.
@@ -126,9 +161,8 @@ fn is_param_ref(node: NodeId, arena: &AstArena, param: &str) -> bool {
 /// `$v[].x`, whose flag `process_ast` propagates onto the path) forces the
 /// path to preserve singletons as arrays. No lifted shape carries that
 /// flag, so such a path is not liftable — decline instead of collapsing
-/// (jsntrs-6wr.3). A `{…}` group-by postfix on the path (`$v.x{'k': $}`)
-/// is declined for the same reason: the lift returns the field value, the
-/// general path returns the grouped object (jsntrs-6wr.9).
+/// (jsntrs-6wr.3). Grouping the path (`$v.x{'k': $}`) or the parameter
+/// (`$v{'k': $}.k`) also changes the lookup or its result (jsntrs-6wr.9).
 fn extract_param_field(node: NodeId, arena: &AstArena, param: &str) -> Option<String> {
     let Expr::Path {
         steps,
@@ -142,7 +176,7 @@ fn extract_param_field(node: NodeId, arena: &AstArena, param: &str) -> Option<St
     if steps.len() != 2 {
         return None;
     }
-    if !is_param_ref(steps[0], arena, param) {
+    if plain_variable_name(arena, steps[0]) != Some(param) {
         return None;
     }
     match arena.get(steps[1]) {
@@ -241,7 +275,7 @@ fn analyze_binary(
     if params.len() >= 2 && is_arithmetic(op) {
         let param_prev = &params[0];
         let param_curr = &params[1];
-        if is_param_ref(lhs, arena, param_prev) {
+        if plain_variable_name(arena, lhs) == Some(param_prev.as_str()) {
             // Simple: $prev op $curr.field
             if let Some(field) = extract_param_field(rhs, arena, param_curr) {
                 return Some(SimpleLambda::ReduceAccum { field, op });
@@ -387,12 +421,10 @@ fn classify_template_operand(node: NodeId, arena: &AstArena, param: &str) -> Opt
         Expr::Function {
             procedure,
             arguments,
+            group: None,
             ..
         } => {
-            let func_name = match arena.get(*procedure) {
-                Expr::Variable { name, .. } => name.as_str(),
-                _ => return None,
-            };
+            let func_name = plain_variable_name(arena, *procedure)?;
             match func_name {
                 // $string($param.field)
                 "string" if arguments.len() == 1 => extract_param_field(arguments[0], arena, param)
@@ -825,31 +857,40 @@ pub(crate) struct MappedCall {
 }
 
 /// Classification of a function argument for lifted dispatch.
-#[derive(Debug, Clone)]
-pub enum CallArg {
+#[derive(Debug)]
+enum CallArg {
     /// $param.field — resolved per item via get_field
     Field(String),
     /// A constant value — evaluated once at analysis time
     Const(Value),
-    /// A complex expression that can't be lifted — falls back to per-item eval
-    Expr(NodeId),
+}
+
+/// Analyze a mapped lambda body in its defining arena and closure.
+pub(super) fn analyze_mapped_lambda_call(
+    lambda: &Lambda,
+    closure: &Rc<Environment>,
+) -> Option<MappedCall> {
+    let (arena, body) = lambda.body_ast();
+    analyze_mapped_call(body, arena, Some(&lambda.params), closure)
 }
 
 /// Analyze a function call node in a mapped context.
-/// `param` is the mapping variable name (e.g., the implicit scope in `.()` or the lambda param).
-/// `env` must be the scope the callee name resolves in on the general path:
-/// the lambda's closure for HOF lifts, the step's own env for `.()` steps.
 ///
-/// Returns Some(MappedCall) if the call can be lifted, None otherwise.
+/// A lambda's first parameter is the mapped item. All parameters can shadow
+/// names in the closure. A path step has no parameter bindings.
 pub(crate) fn analyze_mapped_call(
     node: NodeId,
     arena: &AstArena,
-    param: Option<&str>,
+    params: Option<&[String]>,
     env: &Rc<Environment>,
 ) -> Option<MappedCall> {
     if crate::fast_path::testing::fast_paths_disabled() {
         return None;
     }
+    let param = match params {
+        Some(params) => Some(params.first()?.as_str()),
+        None => None,
+    };
     // The node should be a Function call, possibly wrapped in a Block.
     let func_node = unwrap_block(node, arena);
 
@@ -866,21 +907,20 @@ pub(crate) fn analyze_mapped_call(
             arguments,
             group: None,
             ..
-        } => (*procedure, arguments.clone()),
+        } => (*procedure, arguments),
         _ => return None,
     };
 
     // Resolve the function from the environment.
     // procedure is typically a Variable node ($formatNumber → Variable { name: "formatNumber" })
-    let func_name = match arena.get(procedure) {
-        Expr::Variable { name, .. } => name.as_str(),
-        _ => return None,
-    };
-    let func_val = env.lookup(func_name)?;
+    let func_name = plain_variable_name(arena, procedure)?;
+    if params.is_some_and(|params| params.iter().any(|name| name == func_name)) {
+        return None;
+    }
+    let func_val = env.lookup_binding(func_name)?;
     let Value::Function(func) = func_val else {
         return None;
     };
-
     // An under-supplied lambda call means something different on each of the
     // two general paths this lift stands in for: as a path step
     // (`eval_path_function_step`) the context item is prepended as the first
@@ -889,16 +929,16 @@ pub(crate) fn analyze_mapped_call(
     // template carries no context item and cannot tell the two apart, so
     // decline the lift and let each caller's general path apply its own rule
     // (jsntrs-6wr.5).
-    if let FunctionValue::Lambda(ref lambda) = *func
+    if let FunctionValue::Lambda(lambda) = func.unrooted()
         && lambda.params.len() > arguments.len()
     {
         return None;
     }
 
-    // Classify each argument.
+    // An unsupported argument sends the whole call through general evaluation.
     let mut arg_template = Vec::with_capacity(arguments.len());
-    for &arg_node in &arguments {
-        arg_template.push(classify_call_arg(arg_node, arena, param));
+    for &arg_node in arguments {
+        arg_template.push(classify_call_arg(arena, arg_node, param)?);
     }
 
     // Only worth lifting if at least one arg is a Field (otherwise nothing varies per item).
@@ -907,30 +947,23 @@ pub(crate) fn analyze_mapped_call(
         return None;
     }
 
-    // Bail if any arg is a complex Expr — we can't fully lift.
-    // (Could still partially lift, but keep it simple for now.)
-    let has_complex = arg_template.iter().any(|a| matches!(a, CallArg::Expr(_)));
-    if has_complex {
+    // Prepared state inlines the exact builtin resolved from this scope.
+    let prepared = if super::is_canonical_builtin(func_name, &func) {
+        try_prepare(func_name, &arg_template)
+    } else {
+        None
+    };
+    // Environment-aware calls can observe the callback frame. With a known
+    // string pattern, $contains only performs a substring test.
+    if params.is_some()
+        && matches!(
+            func.unrooted(),
+            FunctionValue::EnvAwareBuiltin(_) | FunctionValue::Captured(_)
+        )
+        && !matches!(prepared, Some(PreparedState::Contains { .. }))
+    {
         return None;
     }
-
-    // Try to pre-compute function-specific state from constant args.
-    // Prepared state re-implements stdlib semantics keyed by name, so it
-    // must only engage when the name resolved to a builtin — a user lambda
-    // shadowing $round must dispatch through call_function below.
-    // Prepared state replicates stdlib semantics, so it may only serve the
-    // stdlib function itself: gate on Rc identity with the canonical
-    // registration. A custom function or lambda bound over the same name
-    // (its Rc can never be the canonical one) takes the generic call path.
-    let prepared = match &*func {
-        FunctionValue::Builtin(rc)
-            if crate::stdlib::canonical_prepared(func_name)
-                .is_some_and(|canon| Rc::ptr_eq(rc, &canon)) =>
-        {
-            try_prepare(func_name, &arg_template)
-        }
-        _ => None,
-    };
 
     crate::fast_path::testing::record_hit();
 
@@ -945,39 +978,16 @@ pub(crate) fn analyze_mapped_call(
 /// Unwrap a single-expression Block to get the inner expression.
 fn unwrap_block(node: NodeId, arena: &AstArena) -> NodeId {
     if let Expr::Block { expressions, .. } = arena.get(node)
-        && expressions.len() == 1
+        && let [expression] = expressions.as_slice()
     {
-        return expressions[0];
+        return *expression;
     }
     node
 }
 
-/// Classify a function argument as Field, Const, or Expr.
-fn classify_call_arg(node: NodeId, arena: &AstArena, param: Option<&str>) -> CallArg {
+fn classify_call_arg(arena: &AstArena, node: NodeId, param: Option<&str>) -> Option<CallArg> {
     match arena.get(node) {
-        // String literal
-        Expr::StringLit { value, .. } => CallArg::Const(Value::String(value.clone().into())),
-
-        // Number literal
-        Expr::NumberLit { value, .. } => CallArg::Const(Value::Number(*value)),
-
-        // Boolean/null literal
-        Expr::ValueLit { value, .. } => match value.as_str() {
-            "true" => CallArg::Const(Value::Bool(true)),
-            "false" => CallArg::Const(Value::Bool(false)),
-            "null" => CallArg::Const(Value::Null),
-            _ => CallArg::Expr(node),
-        },
-
-        // $param.field or just FieldName (implicit scope)
-        Expr::Path { .. } => {
-            if let Some(p) = param
-                && let Some(field) = extract_param_field(node, arena, p)
-            {
-                return CallArg::Field(field);
-            }
-            CallArg::Expr(node)
-        }
+        Expr::Path { .. } => extract_param_field(node, arena, param?).map(CallArg::Field),
 
         // Bare field name (in .() mapping context, no explicit param).
         // `keep_array` (`x[]`) wraps singletons, which CallArg::Field
@@ -990,13 +1000,10 @@ fn classify_call_arg(node: NodeId, arena: &AstArena, param: Option<&str>) -> Cal
             keep_array: false,
             ..
         } if group.is_none() && focus.is_none() && index.is_none() && param.is_none() => {
-            CallArg::Field(value.clone())
+            Some(CallArg::Field(value.clone()))
         }
 
-        // Bare $param reference (the whole object)
-        Expr::Variable { name, .. } if param.is_some_and(|p| name == p) => CallArg::Expr(node),
-
-        _ => CallArg::Expr(node),
+        _ => extract_literal(arena, node).map(CallArg::Const),
     }
 }
 
@@ -1157,7 +1164,6 @@ pub(crate) fn exec_mapped_call(
         match arg {
             CallArg::Field(name) => args.push(get_field(item, name)),
             CallArg::Const(val) => args.push(val.clone()),
-            CallArg::Expr(_node) => unreachable!("complex args filtered out in analysis"),
         }
     }
     // Mirror the general path: *every* call site validates and coerces a
@@ -1166,7 +1172,7 @@ pub(crate) fn exec_mapped_call(
     // bare function path step (jsntrs-6wr.7, jsntrs-p0v.7). `call_function`
     // hands them to the raw fn unchecked, which silently accepted extra
     // arguments and skipped singleton coercion.
-    if let FunctionValue::SignedBuiltin { signature, .. } = &*mc.func {
+    if let FunctionValue::SignedBuiltin { signature, .. } = mc.func.unrooted() {
         let (coerced, return_undefined) = crate::evaluator::process_call_args(signature, &args)
             .map_err(|e| e.or_token(&mc.token))?;
         if return_undefined {
@@ -1188,6 +1194,7 @@ mod tests {
     use crate::parser::{Parser, process_ast};
     use crate::value::{CompareOp, Value};
     use std::rc::Rc;
+    use std::sync::Arc;
 
     /// Helper: parse a lambda literal and run the fast-path analyzer on it.
     fn analyze_src(src: &str) -> Option<SimpleLambda> {
@@ -1196,9 +1203,12 @@ mod tests {
         let mut env = Environment::new();
         crate::stdlib::register_all(&mut env);
         let env = Rc::new(env);
-        match eval(&arena, root, &Value::Undefined, &env).expect("eval failed") {
-            Value::Function(f) => match *f {
-                FunctionValue::Lambda(lam) => analyze_lambda(&lam.params, lam.body, &arena),
+        match eval(&Arc::new(arena), root, &Value::Undefined, &env).expect("eval failed") {
+            Value::Function(f) => match f.unrooted() {
+                FunctionValue::Lambda(lam) => {
+                    let (arena, body) = lam.body_ast();
+                    analyze_lambda(&lam.params, body, arena)
+                }
                 other => panic!("expected lambda, got {other:?}"),
             },
             other => panic!("expected function, got {other:?}"),
@@ -1584,7 +1594,7 @@ mod tests {
         crate::stdlib::register_all(&mut env);
         env.bind("$", input.clone());
         let env = Rc::new(env);
-        eval(&arena, root, input, &env).expect("eval failed")
+        eval(&Arc::new(arena), root, input, &env).expect("eval failed")
     }
 
     fn nums_input(values: &[f64]) -> Value {
@@ -1713,7 +1723,7 @@ mod tests {
         crate::stdlib::register_all(&mut env);
         env.bind("$", input.clone());
         let env = Rc::new(env);
-        eval(&arena, root, input, &env)
+        eval(&Arc::new(arena), root, input, &env)
     }
 
     /// Regression test for jsntrs-6wr.7 and jsntrs-p0v.7: every call site

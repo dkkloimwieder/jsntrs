@@ -4,6 +4,7 @@
 //! handling, including index-binding (`#`) and keep-array interaction.
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::error::{JsonataError, JsonataResult};
 use crate::parser::BinaryOp;
@@ -18,7 +19,7 @@ use super::{PARENT_BINDING, descendant_lookup, eval_no_stack_check, eval_operand
 /// Subscript/filter binary `[` — needs AST-level access to lhs for
 /// Descendant checks, index_var extraction, and keep_array detection.
 pub(super) fn eval_subscript_binary(
-    arena: &AstArena,
+    arena: &Arc<AstArena>,
     node: NodeId,
     lhs: NodeId,
     rhs: NodeId,
@@ -166,7 +167,7 @@ pub(super) fn all_numeric_indices(items: &[Value]) -> JsonataResult<bool> {
 }
 
 fn eval_subscript(
-    arena: &AstArena,
+    arena: &Arc<AstArena>,
     rhs: NodeId,
     left: &Value,
     input: &Value,
@@ -236,7 +237,7 @@ fn eval_subscript(
     // the probe: whenever the predicate was not numeric it fell through to the
     // loop, which had the binding right all along.
     let filter_env_owned: Option<Rc<Environment>> = if needs_env {
-        let fe = Rc::new(Environment::new_child(Rc::clone(env)));
+        let fe = Rc::new(env.subscope());
         fe.bind(PARENT_BINDING, input.clone());
         Some(fe)
     } else {
@@ -312,7 +313,7 @@ fn eval_subscript(
 /// truthiness test instead answered undefined, because `$boolean([0])` is
 /// false.
 fn eval_subscript_single(
-    arena: &AstArena,
+    arena: &Arc<AstArena>,
     rhs: NodeId,
     left: &Value,
     input: &Value,
@@ -323,7 +324,7 @@ fn eval_subscript_single(
     // Conditionally bind %% → input for the % operator.
     let filter_env_owned;
     let eval_env = if needs_env {
-        filter_env_owned = Rc::new(Environment::new_child(Rc::clone(env)));
+        filter_env_owned = Rc::new(env.subscope());
         filter_env_owned.bind(PARENT_BINDING, input.clone());
         &filter_env_owned
     } else {
@@ -367,10 +368,10 @@ fn eval_subscript_single(
     Ok(Value::Undefined)
 }
 
-/// Select elements by an all-numeric index list (e.g. [[1..3,8,-1]]).
-/// Matches Go's selectByIndices: resolve negative indices (add len), sort
-/// ascending, then select — [[1..3,8,-1]] on a 10-element array gives sorted
-/// actual indices [1,2,3,8,9] → elements [2,3,4,9,10].
+/// Select elements by a list of numeric indices. Resolve negative indices
+/// relative to the end and return the selected elements in index order.
+/// For example, `[1..10][[1..3,8,-1]]` selects indices `[1,2,3,8,9]`
+/// and returns `[2,3,4,9,10]`.
 ///
 /// The selection is a *result sequence*, not a matched array, so it obeys the
 /// collapsing rules:

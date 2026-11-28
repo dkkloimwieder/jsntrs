@@ -19,23 +19,24 @@ mod string_funcs;
 mod types;
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::evaluator::{BuiltinFn, Environment, FunctionValue};
 use crate::value::Value;
 
 thread_local! {
-    /// Canonical `Rc` identities for the builtins that have `PreparedState`
-    /// fast paths in `hof_fast`. `register_all` binds clones of these, and
-    /// `analyze_mapped_call` only prepares when the name resolves to the
-    /// canonical `Rc` (`Rc::ptr_eq`) — so a custom function bound over the
-    /// same name always takes the generic call path. Thread-local because
-    /// `Value` (and thus environments) is `!Send`; comparisons never cross
-    /// threads.
-    static CANONICAL_PREPARED: [(&'static str, Rc<BuiltinFn>); 4] = [
-        ("contains", Rc::new(string_funcs::fn_contains)),
-        ("round", Rc::new(numeric::fn_round)),
-        ("formatBase", Rc::new(numeric::fn_format_base)),
-        ("formatNumber", Rc::new(format_number::fn_format_number)),
+    /// Builtins that HOF fast paths may inline. All environments bind
+    /// clones of these thread-local values so lifts can verify the exact
+    /// implementation and signature after resolving a name.
+    static CANONICAL_BUILTINS: [(&'static str, FunctionValue); 8] = [
+        ("string", signed_builtin("string", string_funcs::fn_string, "x?b?")),
+        ("substring", builtin(string_funcs::fn_substring)),
+        ("uppercase", signed_builtin("uppercase", string_funcs::fn_uppercase, "s?")),
+        ("lowercase", signed_builtin("lowercase", string_funcs::fn_lowercase, "s?")),
+        ("contains", env_builtin(string_funcs::fn_contains)),
+        ("round", builtin(numeric::fn_round)),
+        ("formatBase", builtin(numeric::fn_format_base)),
+        ("formatNumber", builtin(format_number::fn_format_number)),
     ];
 }
 
@@ -57,30 +58,36 @@ pub(crate) fn context_arg_code(from_focus: bool) -> &'static str {
     if from_focus { "T0411" } else { "T0410" }
 }
 
-/// Look up the canonical builtin `Rc` for a prepared-fast-path name.
-pub(crate) fn canonical_prepared(name: &str) -> Option<Rc<BuiltinFn>> {
-    CANONICAL_PREPARED.with(|table| {
-        table
-            .iter()
-            .find(|(n, _)| *n == name)
-            .map(|(_, f)| Rc::clone(f))
+fn is_canonical_builtin(name: &str, resolved: &FunctionValue) -> bool {
+    CANONICAL_BUILTINS.with(|table| {
+        let Some((_, registered)) = table.iter().find(|(n, _)| *n == name) else {
+            return false;
+        };
+        match (registered, resolved) {
+            (FunctionValue::Builtin(expected), FunctionValue::Builtin(actual)) => {
+                Rc::ptr_eq(expected, actual)
+            }
+            (FunctionValue::EnvAwareBuiltin(expected), FunctionValue::EnvAwareBuiltin(actual)) => {
+                Rc::ptr_eq(expected, actual)
+            }
+            (
+                FunctionValue::SignedBuiltin {
+                    func: expected,
+                    signature: expected_signature,
+                },
+                FunctionValue::SignedBuiltin {
+                    func: actual,
+                    signature: actual_signature,
+                },
+            ) => Rc::ptr_eq(expected, actual) && Arc::ptr_eq(expected_signature, actual_signature),
+            _ => false,
+        }
     })
-}
-
-/// Bind a prepared-fast-path builtin from the canonical table.
-fn bind_canonical(env: &mut Environment, name: &str) {
-    let Some(func) = canonical_prepared(name) else {
-        unreachable!("{name} must be in the CANONICAL_PREPARED table")
-    };
-    env.bind(
-        name,
-        Value::Function(Box::new(FunctionValue::Builtin(func))),
-    );
 }
 
 thread_local! {
     static CACHED_ROOT_ENV: std::rc::Rc<Environment> = {
-        let mut env = Environment::new();
+        let mut env = Environment::stdlib_root();
         register_all(&mut env);
         std::rc::Rc::new(env)
     };
@@ -90,10 +97,9 @@ thread_local! {
 ///
 /// Public evaluations build a per-evaluation child of this root
 /// ([`Environment::new_eval_child`](crate::evaluator::Environment)) instead
-/// of re-registering ~70 builtins per call. Invariants: the root is never
-/// bound into after construction, never handed out to user code, and never
-/// torn down — `teardown_cycles` only touches eval-scope closure
-/// environments, which are descendants of the per-eval child.
+/// of re-registering the builtins per call. Evaluation binds variables in
+/// child scopes. Captured functions reach the builtins through their
+/// lexical parents.
 pub(crate) fn cached_root_env() -> std::rc::Rc<Environment> {
     CACHED_ROOT_ENV.with(std::rc::Rc::clone)
 }
@@ -102,18 +108,19 @@ pub(crate) fn cached_root_env() -> std::rc::Rc<Environment> {
 pub fn register_all(env: &mut Environment) {
     // ~70 builtins land below; one up-front reserve avoids rehash churn.
     env.reserve_bindings(70);
+    CANONICAL_BUILTINS.with(|table| {
+        for (name, func) in table {
+            env.bind(*name, Value::Function(Box::new(func.clone())));
+        }
+    });
+
     // ── String ──────────────────────────────────────────────────────
-    bind_signed_builtin(env, "string", string_funcs::fn_string, "x?b?");
     bind_builtin(env, "length", string_funcs::fn_length);
-    bind_builtin(env, "substring", string_funcs::fn_substring);
     bind_builtin(env, "substringBefore", string_funcs::fn_substring_before);
     bind_builtin(env, "substringAfter", string_funcs::fn_substring_after);
-    bind_signed_builtin(env, "uppercase", string_funcs::fn_uppercase, "s?");
-    bind_signed_builtin(env, "lowercase", string_funcs::fn_lowercase, "s?");
     bind_builtin(env, "trim", string_funcs::fn_trim);
     bind_builtin(env, "pad", string_funcs::fn_pad);
-    bind_canonical(env, "contains");
-    bind_builtin(env, "split", string_funcs::fn_split);
+    bind_env_builtin(env, "split", string_funcs::fn_split);
     bind_builtin(env, "join", string_funcs::fn_join);
     bind_builtin(env, "base64encode", string_funcs::fn_base64_encode);
     bind_builtin(env, "base64decode", string_funcs::fn_base64_decode);
@@ -135,7 +142,6 @@ pub fn register_all(env: &mut Environment) {
     bind_builtin(env, "abs", numeric::fn_abs);
     bind_builtin(env, "floor", numeric::fn_floor);
     bind_builtin(env, "ceil", numeric::fn_ceil);
-    bind_canonical(env, "round");
     bind_builtin(env, "power", numeric::fn_power);
     bind_builtin(env, "sqrt", numeric::fn_sqrt);
     bind_builtin(env, "random", numeric::fn_random);
@@ -143,8 +149,6 @@ pub fn register_all(env: &mut Environment) {
     bind_signed_builtin(env, "max", numeric::fn_max, "a<n>");
     bind_signed_builtin(env, "min", numeric::fn_min, "a<n>");
     bind_signed_builtin(env, "average", numeric::fn_average, "a<n>");
-    bind_canonical(env, "formatBase");
-    bind_canonical(env, "formatNumber");
     bind_builtin(env, "formatInteger", format_integer::fn_format_integer);
     bind_builtin(env, "parseInteger", parse_integer::fn_parse_integer);
 
@@ -195,24 +199,15 @@ pub fn register_all(env: &mut Environment) {
     bind_builtin(env, "toMillis", datetime::fn_to_millis);
 }
 
-fn bind_builtin(
-    env: &mut Environment,
-    name: &str,
-    f: fn(&[Value], &Value) -> crate::error::JsonataResult,
-) {
-    let func: Rc<BuiltinFn> = Rc::new(f);
-    env.bind(
-        name,
-        Value::Function(Box::new(FunctionValue::Builtin(func))),
-    );
+type BuiltinImpl = fn(&[Value], &Value) -> crate::error::JsonataResult;
+type EnvBuiltinImpl =
+    fn(&[Value], &Value, &Rc<Environment>, &crate::parser::AstArena) -> crate::error::JsonataResult;
+
+fn builtin(f: BuiltinImpl) -> FunctionValue {
+    FunctionValue::Builtin(Rc::new(f))
 }
 
-fn bind_signed_builtin(
-    env: &mut Environment,
-    name: &str,
-    f: fn(&[Value], &Value) -> crate::error::JsonataResult,
-    signature: &str,
-) {
+fn signed_builtin(name: &str, f: BuiltinImpl, signature: &str) -> FunctionValue {
     let func: Rc<BuiltinFn> = Rc::new(f);
     // Registration signatures are static strings; a parse failure is a
     // programming bug, not a runtime condition.
@@ -220,30 +215,27 @@ fn bind_signed_builtin(
         Ok(specs) => specs,
         Err(e) => unreachable!("builtin ${name} has an invalid signature {signature:?}: {e}"),
     };
-    env.bind(
-        name,
-        Value::Function(Box::new(FunctionValue::SignedBuiltin {
-            func,
-            signature: specs.into(),
-        })),
-    );
+    FunctionValue::SignedBuiltin {
+        func,
+        signature: specs.into(),
+    }
 }
 
-fn bind_env_builtin(
-    env: &mut Environment,
-    name: &str,
-    f: fn(
-        &[Value],
-        &Value,
-        &Rc<Environment>,
-        &crate::parser::AstArena,
-    ) -> crate::error::JsonataResult,
-) {
-    let func: Rc<crate::evaluator::EnvAwareBuiltinFn> = Rc::new(f);
-    env.bind(
-        name,
-        Value::Function(Box::new(FunctionValue::EnvAwareBuiltin(func))),
-    );
+fn bind_builtin(env: &mut Environment, name: &str, f: BuiltinImpl) {
+    env.bind(name, Value::Function(Box::new(builtin(f))));
+}
+
+fn bind_signed_builtin(env: &mut Environment, name: &str, f: BuiltinImpl, signature: &str) {
+    let func = signed_builtin(name, f, signature);
+    env.bind(name, Value::Function(Box::new(func)));
+}
+
+fn env_builtin(f: EnvBuiltinImpl) -> FunctionValue {
+    FunctionValue::EnvAwareBuiltin(Rc::new(f))
+}
+
+fn bind_env_builtin(env: &mut Environment, name: &str, f: EnvBuiltinImpl) {
+    env.bind(name, Value::Function(Box::new(env_builtin(f))));
 }
 
 #[cfg(test)]
@@ -258,7 +250,7 @@ mod tests {
         let mut env = Environment::new();
         register_all(&mut env);
         let env = Rc::new(env);
-        crate::evaluator::eval_no_stack_check(&arena, root, &Value::Undefined, &env)
+        crate::evaluator::eval_no_stack_check(&Arc::new(arena), root, &Value::Undefined, &env)
             .expect("eval failed")
     }
 

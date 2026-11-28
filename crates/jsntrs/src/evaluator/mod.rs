@@ -3,12 +3,14 @@
 //! Port of Go `internal/evaluator/evaluator.go` and supporting files.
 
 mod binary;
+pub(crate) mod closure_scopes;
 pub mod environment;
 pub mod functions;
 mod group;
 mod path;
 pub mod signature;
 mod subscript;
+mod transform;
 
 pub use environment::Environment;
 pub use functions::{
@@ -22,13 +24,16 @@ use binary::eval_binary;
 use group::eval_group_by;
 use path::{
     collapse_val, eval_descendant_step, eval_path, eval_path_step, flatten_to_vec,
-    get_step_bindings, node_has_parent_ref, path_has_tuple_step, value_ptr_eq,
+    get_step_bindings, node_has_parent_ref, path_has_tuple_step, split_path_at_reduce,
 };
+use transform::{apply_transform, eval_transform, transform_document};
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::error::{JsonataError, JsonataResult};
-use crate::parser::{AstArena, BinaryOp, Expr, NodeId, UnaryOp};
+use crate::parser::process::is_reduce_boundary;
+use crate::parser::{AstArena, BinaryOp, Expr, NodeId, TemplatePart, UnaryOp};
 use crate::value::{Sequence, Value};
 
 /// Environment variable name for the parent context (`%` operator).
@@ -73,26 +78,32 @@ fn parent_out_of_context() -> JsonataError {
 
 /// Evaluate an AST node against input data in the given environment.
 ///
-/// Returns `Value::Undefined` for missing/undefined results.
-/// This is the main entry point — all node types dispatch through here.
+/// The node must belong to the supplied arena. An AST-backed function
+/// retains the arena that owns its definition.
 ///
 /// # Errors
-/// Returns JSONata-spec error codes for type mismatches, undefined references,
-/// stack overflows, cancellation, and other evaluation failures.
-/// Public eval entry point. Checks stack on first call, then dispatches
-/// to eval_inner which is used for all internal recursive calls (no stack check overhead).
-pub fn eval(arena: &AstArena, node: NodeId, input: &Value, env: &Rc<Environment>) -> JsonataResult {
-    #[cfg(not(target_arch = "wasm32"))]
-    let result = stacker::maybe_grow(crate::STACK_RED_ZONE, crate::STACK_GROW_SIZE, || {
-        eval_inner(arena, node, input, env)
-    });
-    #[cfg(target_arch = "wasm32")]
-    let result = eval_inner(arena, node, input, env);
+/// Returns evaluation errors, such as type mismatches or cancellation.
+pub fn eval(
+    arena: &Arc<AstArena>,
+    node: NodeId,
+    input: &Value,
+    env: &Rc<Environment>,
+) -> JsonataResult {
+    let _evaluation = closure_scopes::EvaluationGuard::enter();
+    let _time = crate::stdlib::datetime::EvaluationTime::start();
+    eval_nested(arena, node, input, env).map(closure_scopes::root)
+}
 
+pub(crate) fn eval_nested(
+    arena: &Arc<AstArena>,
+    node: NodeId,
+    input: &Value,
+    env: &Rc<Environment>,
+) -> JsonataResult {
     // Sequence is an internal representation — collapse it before it
     // crosses the public API boundary. Internal recursion goes through
     // eval_inner and never re-enters here.
-    result.map(collapse_sequence)
+    eval_with_stack_check(arena, node, input, env).map(collapse_sequence)
 }
 
 /// Collapse an internal [`Sequence`] at a *consumer* boundary.
@@ -127,7 +138,7 @@ pub(crate) fn collapse_sequence(value: Value) -> Value {
 /// no move at all.
 #[inline]
 pub(crate) fn eval_operand(
-    arena: &AstArena,
+    arena: &Arc<AstArena>,
     node: NodeId,
     input: &Value,
     env: &Rc<Environment>,
@@ -190,7 +201,7 @@ pub(crate) fn collapse_sequence_in_place(value: &mut Value) {
 /// the evaluator. Stack growth is handled at deep-recursion entry points
 /// (call_function for lambda bodies).
 pub(crate) fn eval_no_stack_check(
-    arena: &AstArena,
+    arena: &Arc<AstArena>,
     node: NodeId,
     input: &Value,
     env: &Rc<Environment>,
@@ -201,7 +212,7 @@ pub(crate) fn eval_no_stack_check(
 /// Check remaining stack and grow if needed. Called from deep-recursion
 /// entry points (call_function lambda body, etc.).
 pub(crate) fn eval_with_stack_check(
-    arena: &AstArena,
+    arena: &Arc<AstArena>,
     node: NodeId,
     input: &Value,
     env: &Rc<Environment>,
@@ -220,7 +231,7 @@ pub(crate) fn eval_with_stack_check(
 
 #[expect(clippy::too_many_lines, clippy::needless_continue)]
 fn eval_inner(
-    arena: &AstArena,
+    arena: &Arc<AstArena>,
     node: NodeId,
     input: &Value,
     env: &Rc<Environment>,
@@ -246,6 +257,7 @@ fn eval_inner(
             // ── Leaf nodes ──
             Expr::ValueLit { value, .. } => return Ok(eval_value_lit(value)),
             Expr::StringLit { value, .. } => return Ok(Value::String(value.clone().into())),
+            Expr::Template { parts, .. } => return eval_template(arena, parts, input, cur_env),
             Expr::NumberLit { value: n, .. } => return Ok(Value::Number(*n)),
             Expr::Variable { name, group, .. } => {
                 if group.is_some() {
@@ -272,9 +284,11 @@ fn eval_inner(
                     other => Ok(other),
                 };
             }
-            Expr::Regex { pattern, flags, .. } => return Ok(eval_regex(pattern, flags)),
+            Expr::Regex { pattern, flags, .. } => {
+                return Ok(crate::stdlib::regex::regex_literal(pattern, flags));
+            }
             Expr::Parent { .. } => {
-                return match cur_env.lookup(PARENT_BINDING) {
+                return match cur_env.lookup_binding(PARENT_BINDING) {
                     Some(val) if !val.is_null() && !val.is_undefined() => Ok(val),
                     _ if parent_shadowed(cur_env) => Ok(Value::Undefined),
                     _ => Err(parent_out_of_context()),
@@ -285,7 +299,7 @@ fn eval_inner(
             // ── Tail-call optimized: Block ──
             Expr::Block { expressions, .. } => {
                 let expressions = expressions.clone();
-                let child_env = Rc::new(Environment::new_child(Rc::clone(cur_env)));
+                let child_env = Rc::new(cur_env.subscope());
                 if expressions.is_empty() {
                     return Ok(Value::Undefined);
                 }
@@ -398,12 +412,37 @@ fn eval_value_lit(value: &str) -> Value {
     }
 }
 
+fn eval_template(
+    arena: &Arc<AstArena>,
+    parts: &[TemplatePart],
+    input: &Value,
+    env: &Rc<Environment>,
+) -> JsonataResult {
+    let mut output = String::new();
+    for (index, part) in parts.iter().enumerate() {
+        env.poll_cancelled(index)?;
+        match part {
+            TemplatePart::Text { value, .. } => output.push_str(value),
+            TemplatePart::Expr { node, source } if !node.is_empty() => {
+                // Interpolations consume sequences like '&' operands. A
+                // nested template can evaluate through hundreds of frames.
+                let value = collapse_sequence(eval_with_stack_check(arena, *node, input, env)?);
+                value
+                    .stringify_into(&mut output)
+                    .map_err(|error| error.with_token("{").with_position(source.start))?;
+            }
+            TemplatePart::Expr { .. } => {}
+        }
+    }
+    Ok(Value::String(output.into()))
+}
+
 fn eval_variable(name: &str, input: &Value, env: &Rc<Environment>) -> Value {
     if name.is_empty() {
         // Bare $ — refers to the current input context.
         return input.clone();
     }
-    env.lookup(name).unwrap_or(Value::Undefined)
+    env.lookup_binding(name).unwrap_or(Value::Undefined)
 }
 
 // ── Name (field access) ─────────────────────────────────────────────
@@ -544,45 +583,10 @@ fn collect_descendants(input: &Value, seq: &mut Sequence) {
     }
 }
 
-// ── Regex ───────────────────────────────────────────────────────────
-
-fn eval_regex(pattern: &str, flags: &str) -> Value {
-    // A regex literal evaluates to a {pattern, flags} object. The object is
-    // immutable (any mutation path copies via Rc::make_mut), so a literal
-    // inside a predicate over 100k items can share one allocation instead of
-    // rebuilding the map per element. Bounded like the stdlib regex cache:
-    // cleared wholesale when full.
-    thread_local! {
-        static LITERAL_CACHE: std::cell::RefCell<
-            std::collections::HashMap<compact_str::CompactString, Value, foldhash::fast::RandomState>,
-        > = std::cell::RefCell::new(std::collections::HashMap::default());
-    }
-    const LITERAL_CACHE_CAP: usize = 256;
-    let mut key = compact_str::CompactString::with_capacity(flags.len() + 1 + pattern.len());
-    key.push_str(flags);
-    key.push('\0');
-    key.push_str(pattern);
-    LITERAL_CACHE.with(|cache| {
-        if let Some(v) = cache.borrow().get(key.as_str()) {
-            return v.clone();
-        }
-        let mut obj = crate::value::ObjectMap::default();
-        obj.insert("pattern".into(), Value::String(pattern.into()));
-        obj.insert("flags".into(), Value::String(flags.into()));
-        let v = Value::Object(Rc::new(obj));
-        let mut map = cache.borrow_mut();
-        if map.len() >= LITERAL_CACHE_CAP {
-            map.clear();
-        }
-        map.insert(key, v.clone());
-        v
-    })
-}
-
 // ── Chain operator (~>) ─────────────────────────────────────────────
 
 fn eval_chain(
-    arena: &AstArena,
+    arena: &Arc<AstArena>,
     rhs: NodeId,
     piped: &Value,
     input: &Value,
@@ -616,7 +620,7 @@ fn eval_chain(
 }
 
 fn eval_chain_step(
-    arena: &AstArena,
+    arena: &Arc<AstArena>,
     rhs: NodeId,
     piped: &Value,
     input: &Value,
@@ -669,35 +673,18 @@ fn eval_chain_step(
     // Otherwise evaluate right side and call it.
     let fn_val = eval_no_stack_check(arena, rhs, input, env)?;
 
-    // If right side is a regex object, apply regex test (like $contains).
+    // Preserve support for legacy pattern objects supplied as values.
     if let Value::Object(ref obj) = fn_val
         && obj.contains_key("pattern")
     {
-        return apply_regex_chain(piped, obj);
+        return crate::stdlib::regex::call_pattern_object(piped, obj);
     }
 
     match &fn_val {
         Value::Function(func) => {
             // If piped is itself a function, compose them rather than calling fn(piped).
             if let Value::Function(piped_fn) = piped {
-                let outer = func.clone();
-                let inner = piped_fn.clone();
-                let env_clone = Rc::clone(env);
-                let composed: Rc<crate::evaluator::EnvAwareBuiltinFn> = Rc::new(
-                    move |args: &[Value],
-                          focus: &Value,
-                          _env: &Rc<Environment>,
-                          arena: &AstArena| {
-                        // Collapse sequences between composition steps.
-                        let intermediate = collapse_sequence(call_function(
-                            &inner, args, focus, &env_clone, arena,
-                        )?);
-                        call_function(&outer, &[intermediate], focus, &env_clone, arena)
-                    },
-                );
-                return Ok(Value::Function(Box::new(FunctionValue::EnvAwareBuiltin(
-                    composed,
-                ))));
+                return Ok(FunctionValue::compose(piped_fn, func, env));
             }
             {
                 let result = call_function(func, std::slice::from_ref(piped), input, env, arena)?;
@@ -711,75 +698,10 @@ fn eval_chain_step(
     }
 }
 
-/// Apply a regex test to a piped value in chain context (~> /regex/).
-/// Returns the first match object if the regex matches, or Undefined if not.
-///
-/// This is the *matcher-protocol* object, the structure a custom matcher
-/// function has to hand back for `$match` to iterate (see
-/// `stdlib::regex::match_with_custom_matcher`, and
-/// `testdata/groups/matchers/case000`). It keeps `start`/`end` and is
-/// **not** the `{match, index, groups}` element `$match` publishes
-/// (jsntrs-eet).
-///
-/// Both shapes are documented, and they genuinely differ. `$match`'s
-/// element is specified on docs.jsonata.org/string-functions ("index - the
-/// offset (starting at zero) within `str` of this match"); this object is
-/// specified on docs.jsonata.org/regex, which names five fields —
-/// "start - the starting position (zero offset) of the matching substring
-/// within the original string", "end - the endinging position …" [sic],
-/// plus `match`, `groups` and "next - when invoked, will return details of
-/// the second occurrence of any matching substring (and so on)".
-///
-/// jsntrs builds four of those five: `next` is missing, which is a real
-/// gap against that page rather than a choice — see jsntrs-h77.
-fn apply_regex_chain(piped: &Value, regex_obj: &crate::value::ObjectMap) -> JsonataResult {
-    let s = match piped {
-        Value::String(s) => &**s,
-        _ => return Ok(Value::Undefined),
-    };
-    let pattern = match regex_obj.get("pattern") {
-        Some(Value::String(p)) => &**p,
-        _ => return Ok(Value::Undefined),
-    };
-    let flags = match regex_obj.get("flags") {
-        Some(Value::String(f)) => &**f,
-        _ => "",
-    };
-    let re = crate::stdlib::regex::compile_regex(pattern, flags)
-        .map_err(|e| JsonataError::new("D1002", format!("invalid regex: {}", e.message)))?;
-    if let Some(caps) = re.captures(s) {
-        let m = caps.get(0).ok_or_else(|| {
-            JsonataError::new(
-                "D0000",
-                "capture group 0 always exists when captures succeed",
-            )
-        })?;
-        // Build match object similar to $match.
-        let mut obj = crate::value::ObjectMap::default();
-        obj.insert("match".into(), Value::String(m.as_str().into()));
-        let start = s[..m.start()].chars().count();
-        let end = s[..m.end()].chars().count();
-        obj.insert("start".into(), Value::Number(start as f64));
-        obj.insert("end".into(), Value::Number(end as f64));
-        // Collect capture groups (skip group 0 which is the full match).
-        let mut groups = Vec::new();
-        for i in 1..caps.len() {
-            match caps.get(i) {
-                Some(g) => groups.push(Value::String(g.as_str().into())),
-                None => groups.push(Value::String("".into())),
-            }
-        }
-        obj.insert("groups".into(), Value::Array(Rc::from(groups)));
-        Ok(Value::Object(Rc::new(obj)))
-    } else {
-        Ok(Value::Undefined)
-    }
-}
-
 // ── Unary operators ─────────────────────────────────────────────────
 
 fn eval_unary(
-    arena: &AstArena,
+    arena: &Arc<AstArena>,
     node: NodeId,
     input: &Value,
     env: &Rc<Environment>,
@@ -922,7 +844,7 @@ fn eval_unary(
 // eval_block and eval_condition are handled inline in eval() loop for TCO.
 
 fn eval_bind(
-    arena: &AstArena,
+    arena: &Arc<AstArena>,
     node: NodeId,
     input: &Value,
     env: &Rc<Environment>,
@@ -950,7 +872,7 @@ fn eval_bind(
 // ── Sort expression (^) ─────────────────────────────────────────────
 
 fn eval_sort(
-    arena: &AstArena,
+    arena: &Arc<AstArena>,
     node: NodeId,
     input: &Value,
     env: &Rc<Environment>,
@@ -1063,7 +985,7 @@ fn eval_sort(
 /// no subsequent expression takes the matched array as its context, so rule
 /// 3's exemption stands and the array is the step's own value.
 fn sort_evaluated_items(
-    arena: &AstArena,
+    arena: &Arc<AstArena>,
     items: Value,
     terms: &[crate::parser::SortTerm],
     env: &Rc<Environment>,
@@ -1141,7 +1063,7 @@ fn sorted_sequence(arr: Vec<Value>) -> Value {
 /// flag, so `a[]^(%.k)` answered `{"b": 1}` where `a[]^(b)` answered
 /// `[{"b": 1}]` (jsntrs-09h).
 fn eval_sort_with_parent_tracking(
-    arena: &AstArena,
+    arena: &Arc<AstArena>,
     sort_expr: NodeId,
     terms: &[crate::parser::SortTerm],
     input: &Value,
@@ -1176,17 +1098,23 @@ fn eval_sort_with_parent_tracking(
 /// Build pathCtx tuples for a sort expression, splitting paths into prefix + lastStep
 /// so that parent bindings are preserved.
 fn build_sort_ctxs(
-    arena: &AstArena,
+    arena: &Arc<AstArena>,
     sort_expr: NodeId,
     input: &Value,
     env: &Rc<Environment>,
 ) -> Result<Vec<(Value, Rc<Environment>)>, JsonataError> {
-    if let Expr::Path { steps, .. } = arena.get(sort_expr) {
-        let steps = steps.clone();
+    if let Expr::Path { steps, .. } = arena.get(sort_expr)
+        && !is_reduce_boundary(arena, sort_expr)
+    {
+        let (reduction, steps) = split_path_at_reduce(arena, steps);
+        let reduced = reduction
+            .map(|step| eval_with_stack_check(arena, step, input, env))
+            .transpose()?;
         if steps.is_empty() {
             return Ok(vec![]);
         }
         // Walk prefix steps in tuple mode to build parent contexts.
+        let input = reduced.as_ref().unwrap_or(input);
         let prefix_ctxs = walk_prefix_steps(arena, &steps[..steps.len() - 1], input, env)?;
         // Expand the last step with parent tracking.
         return expand_last_step(arena, steps[steps.len() - 1], &prefix_ctxs);
@@ -1197,7 +1125,7 @@ fn build_sort_ctxs(
     // parser leaves an undecorated `a` as a bare `Name` rather than wrapping
     // it in a `Path`, and routing that through the branch below instead left
     // `%` unbound — so `a^(%.k)` raised S0217 while `x.a^(%.k)` worked.
-    if sort_operand_navigates(arena, sort_expr) {
+    if !is_reduce_boundary(arena, sort_expr) && sort_operand_navigates(arena, sort_expr) {
         return expand_last_step(arena, sort_expr, &[(input.clone(), Rc::clone(env))]);
     }
 
@@ -1245,7 +1173,7 @@ fn sort_operand_navigates(arena: &AstArena, node: NodeId) -> bool {
 
 /// Walk prefix path steps in tuple mode, binding parent context at each step.
 fn walk_prefix_steps(
-    arena: &AstArena,
+    arena: &Arc<AstArena>,
     steps: &[NodeId],
     input: &Value,
     env: &Rc<Environment>,
@@ -1266,7 +1194,7 @@ fn walk_prefix_steps(
             let is_join = focus_var.is_some();
             let items = flatten_to_vec(result);
             for (j, elem) in items.iter().enumerate() {
-                let child_env = Environment::new_child(Rc::clone(ctx_env));
+                let child_env = ctx_env.subscope();
                 child_env.bind(PARENT_BINDING, val.clone());
                 if is_join {
                     child_env.bind(JOIN_FLAG, Value::Bool(true));
@@ -1291,7 +1219,7 @@ fn walk_prefix_steps(
 
 /// Expand prefix contexts via the final step with parent tracking.
 fn expand_last_step(
-    arena: &AstArena,
+    arena: &Arc<AstArena>,
     last_step: NodeId,
     prefix_ctxs: &[(Value, Rc<Environment>)],
 ) -> Result<Vec<(Value, Rc<Environment>)>, JsonataError> {
@@ -1309,7 +1237,7 @@ fn expand_last_step(
         let is_join = focus_var.is_some();
         let items = flatten_to_vec(result);
         for (j, elem) in items.iter().enumerate() {
-            let child_env = Environment::new_child(Rc::clone(ctx_env));
+            let child_env = ctx_env.subscope();
             child_env.bind(PARENT_BINDING, val.clone());
             if is_join {
                 child_env.bind(JOIN_FLAG, Value::Bool(true));
@@ -1328,7 +1256,7 @@ fn expand_last_step(
 }
 
 fn compare_sort_terms(
-    arena: &AstArena,
+    arena: &Arc<AstArena>,
     terms: &[crate::parser::SortTerm],
     a: &Value,
     b: &Value,
@@ -1346,297 +1274,6 @@ fn compare_sort_terms(
         }
     }
     Ok(0)
-}
-
-// ── Transform expression (|pattern|update,delete|) ──────────────────
-
-// Consistent return type with eval dispatch table.
-fn eval_transform(arena: &AstArena, node: NodeId, _input: &Value, env: &Rc<Environment>) -> Value {
-    // Transform returns a function that, when applied to input, performs the transformation.
-    let (pattern, update, delete) = match arena.get(node) {
-        Expr::Transform {
-            pattern,
-            update,
-            delete,
-            ..
-        } => (*pattern, *update, *delete),
-        _ => unreachable!("eval_transform is dispatched only for Expr::Transform nodes"),
-    };
-
-    // Return a function value that performs the transform when called.
-    // When called via the pipe operator (~>), the piped value is args[0].
-    let env_for_fn = Rc::clone(env);
-    let transform_fn: Rc<crate::evaluator::EnvAwareBuiltinFn> = Rc::new(
-        move |args: &[Value], _focus: &Value, _env: &Rc<Environment>, arena: &AstArena| {
-            let doc = transform_document(args)?;
-            apply_transform(arena, pattern, update, delete, &doc, &env_for_fn)
-        },
-    );
-
-    Value::Function(Box::new(FunctionValue::EnvAwareBuiltin(transform_fn)))
-}
-
-/// Type-check a transform's document argument the way its signature does.
-///
-/// `evaluateTransformExpression` ends with
-/// `return defineFunction(transformer, '<(oa):o>')`, so `apply()` validates
-/// the document *before* the transformer body runs: an object or an array
-/// passes, everything else — a number, a string, a boolean, `null`, a
-/// function, or no argument at all — is `T0410` on argument 1. Being a
-/// signature check, it also beats the clauses' own errors: `5 ~> |$|5|` is
-/// T0410, not the update clause's T2011.
-///
-/// `undefined` is the one value that passes: the reference's `getSymbol`
-/// maps it to the wildcard `'m'`, and the transformer's first line returns
-/// undefined for it, which is what `nope ~> |$|{"z": 1}|` answers.
-///
-/// jsntrs used to hand every value straight to [`apply_transform`], which
-/// returned a non-object unchanged, and to substitute the context node when
-/// the call supplied no argument at all — a Go-reference habit the JS
-/// signature has no room for (jsntrs-2bc).
-///
-/// A signature is also an *arity*, and the transform's is one:
-///
-/// > The `~>` operator is the operator for function chaining and passes the
-/// > value on the left hand side to the function on the right hand side as
-/// > its first argument. … hence the `|...|...|` syntax generates a function
-/// > with one argument.
-/// > — <https://docs.jsonata.org/other-operators> § `... ~> | ... | ... |`
-/// >   (Transform)
-///
-/// so a second argument is as much a signature failure as a document of the
-/// wrong type, and every other one-argument function in the engine already
-/// says so (`$uppercase("a","b")`, `function($x)<o:o>{…}` called with two —
-/// both `T0410`). jsntrs accepted the extra arguments and transformed
-/// anyway (jsntrs-rxo). The type check runs first, so `$t(5, 5)` still
-/// reports argument 1 and only a document that passes gets as far as the
-/// count — the order jsonata-js's `throwValidationError` produces by
-/// re-matching the signature prefix by prefix.
-fn transform_document(args: &[Value]) -> JsonataResult {
-    let Some(arg) = args.first() else {
-        return Err(transform_signature_error(1));
-    };
-    let doc = collapse_sequence(arg.clone());
-    match doc {
-        Value::Undefined | Value::Object(_) | Value::Array(_) => {}
-        _ => return Err(transform_signature_error(1)),
-    }
-    if args.len() > 1 {
-        return Err(transform_signature_error(2));
-    }
-    Ok(doc)
-}
-
-/// The `T0410` a transform raises for an argument its `<(oa):o>` signature
-/// rejects: argument 1 for a document that is not an object or an array,
-/// argument 2 for the first argument past the only one it declares (the
-/// index jsonata-js's `throwValidationError` reports for extraneous
-/// arguments, `goodTo + 1`).
-fn transform_signature_error(position: usize) -> JsonataError {
-    let detail = if position == 1 {
-        "the transform operator needs an object or an array"
-    } else {
-        "too many arguments"
-    };
-    JsonataError::new(
-        "T0410",
-        format!("argument {position} does not match function signature: {detail}"),
-    )
-}
-
-fn apply_transform(
-    arena: &AstArena,
-    pattern: NodeId,
-    update: NodeId,
-    delete: Option<NodeId>,
-    input: &Value,
-    env: &Rc<Environment>,
-) -> JsonataResult {
-    if input.is_undefined() {
-        return Ok(Value::Undefined);
-    }
-    // Shallow clone: Rc refcount bumps only. Rc::make_mut in replace_in_value
-    // handles copy-on-write — only containers along the mutation path are cloned.
-    let cloned = input.clone();
-
-    let matched = eval_no_stack_check(arena, pattern, &cloned, env)?;
-
-    // Collect target objects from the matched result.
-    // These are VALUE copies of the objects found at matched positions.
-    // Sequences may appear if the pattern expression produces one as its final result.
-    let matched = match matched {
-        Value::Sequence(seq) => seq.into_value(),
-        other => other,
-    };
-    let mut targets: Vec<Value> = Vec::new();
-    match &matched {
-        Value::Object(_) => targets.push(matched.clone()),
-        Value::Array(arr) => {
-            for item in arr.iter() {
-                if item.is_object() {
-                    targets.push(item.clone());
-                }
-            }
-        }
-        _ => {}
-    }
-
-    if targets.is_empty() && !matched.is_undefined() {
-        // Non-object match: validate clauses but don't mutate.
-        validate_transform_clauses(arena, update, delete, &cloned, env)?;
-        return Ok(cloned);
-    }
-
-    // For each matched target, compute what it looks like AFTER applying the transform.
-    // Then walk the clone and replace every occurrence of the original target value
-    // with its updated version. This mirrors Go's pointer-based mutation: since Go
-    // eval returns pointers into the clone, mutating them mutates the clone directly.
-    // In Rust we use value equality to locate the same structural positions.
-    let mut replacements: Vec<(Value, Value)> = Vec::new();
-    for target in &targets {
-        let updated = compute_updated_object(arena, update, delete, target, env)?;
-        replacements.push((target.clone(), updated));
-    }
-
-    let mut result = cloned;
-    replace_all_in_value(&mut result, &replacements);
-    Ok(result)
-}
-
-/// Compute the updated form of a single matched object by applying update and delete clauses.
-/// The update/delete expressions are evaluated with the original (pre-update) object as context,
-/// matching Go's behavior where Eval(node.Update, target, env) uses the unmodified target.
-fn compute_updated_object(
-    arena: &AstArena,
-    update: NodeId,
-    delete: Option<NodeId>,
-    target: &Value,
-    env: &Rc<Environment>,
-) -> Result<Value, JsonataError> {
-    let mut result = target.clone();
-
-    if !update.is_empty() {
-        // Evaluate update expression with the original target as context.
-        let update_val = eval_operand(arena, update, target, env)?;
-        if !update_val.is_undefined() && !update_val.is_null() {
-            if let Value::Object(updates) = update_val {
-                if let Value::Object(ref mut obj) = result {
-                    let obj = Rc::make_mut(obj);
-                    for (k, v) in updates.iter() {
-                        obj.insert(k.clone(), v.clone());
-                    }
-                }
-            } else {
-                return Err(JsonataError::new(
-                    "T2011",
-                    "the insert/update clause of the transform expression must evaluate to an object",
-                ));
-            }
-        }
-    }
-
-    if let Some(del) = delete {
-        // Evaluate delete expression with the original target as context (pre-update),
-        // matching Go: Eval(node.Delete, target, env) where target is the original object.
-        let delete_val = eval_operand(arena, del, target, env)?;
-        if !delete_val.is_undefined() && !delete_val.is_null() {
-            check_delete_clause(&delete_val)?;
-            match delete_val {
-                Value::String(key) => {
-                    if let Value::Object(ref mut obj) = result {
-                        Rc::make_mut(obj).shift_remove(&*key);
-                    }
-                }
-                Value::Array(keys) => {
-                    if let Value::Object(ref mut obj) = result {
-                        let obj = Rc::make_mut(obj);
-                        for k in keys.iter() {
-                            if let Value::String(key) = k {
-                                obj.shift_remove(&**key);
-                            }
-                        }
-                    }
-                }
-                // `check_delete_clause` already rejected every other shape.
-                _ => {}
-            }
-        }
-    }
-
-    Ok(result)
-}
-
-/// The transform delete clause must be a string or an array of strings, the
-/// reference's `isArrayOfStrings` gate. A non-string array element is
-/// **T2012**, not a key that is quietly skipped (jsntrs-p0v.4).
-fn check_delete_clause(delete_val: &Value) -> Result<(), JsonataError> {
-    let ok = match delete_val {
-        Value::String(_) => true,
-        Value::Array(keys) => keys.iter().all(|k| matches!(k, Value::String(_))),
-        _ => false,
-    };
-    if ok {
-        Ok(())
-    } else {
-        Err(JsonataError::new(
-            "T2012",
-            "the delete clause of the transform expression must evaluate to a string or array of strings",
-        ))
-    }
-}
-
-/// Single-pass replacement: walk `value` once and replace every occurrence of any
-/// target in `replacements` (matched by Rc pointer identity). A single walk is
-/// required because `Rc::make_mut` on non-target containers during the walk would
-/// COW-copy their children, destroying the Rc identity that later per-target walks
-/// would need.
-fn replace_all_in_value(value: &mut Value, replacements: &[(Value, Value)]) {
-    for (original, replacement) in replacements {
-        if value_ptr_eq(value, original) {
-            *value = replacement.clone();
-            return;
-        }
-    }
-    match value {
-        Value::Array(arr) => {
-            let mut vec = arr.to_vec();
-            for item in &mut vec {
-                replace_all_in_value(item, replacements);
-            }
-            *arr = Rc::from(vec);
-        }
-        Value::Object(obj) => {
-            for v in Rc::make_mut(obj).values_mut() {
-                replace_all_in_value(v, replacements);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn validate_transform_clauses(
-    arena: &AstArena,
-    update: NodeId,
-    delete: Option<NodeId>,
-    target: &Value,
-    env: &Rc<Environment>,
-) -> Result<(), JsonataError> {
-    if !update.is_empty() {
-        let update_val = eval_operand(arena, update, target, env)?;
-        if !update_val.is_undefined() && !update_val.is_null() && !update_val.is_object() {
-            return Err(JsonataError::new(
-                "T2011",
-                "the insert/update clause of the transform expression must evaluate to an object",
-            ));
-        }
-    }
-    if let Some(del) = delete {
-        let delete_val = eval_operand(arena, del, target, env)?;
-        if !delete_val.is_undefined() && !delete_val.is_null() {
-            check_delete_clause(&delete_val)?;
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1681,6 +1318,8 @@ mod tests {
                 | Expr::Sort { focus: Some(_), .. }
                 | Expr::Block { index: Some(_), .. }
                 | Expr::Block { focus: Some(_), .. }
+                | Expr::Template { index: Some(_), .. }
+                | Expr::Template { focus: Some(_), .. }
         );
         if own {
             return true;
@@ -1767,7 +1406,7 @@ mod tests {
             env.bind("$", input.clone());
         }
         let env = Rc::new(env);
-        eval(&arena, root, input, &env)
+        eval(&Arc::new(arena), root, input, &env)
     }
 
     fn eval_simple(src: &str) -> Value {
@@ -1802,6 +1441,33 @@ mod tests {
     #[test]
     fn eval_string() {
         assert_eq!(eval_simple(r#""hello""#), Value::String("hello".into()));
+    }
+
+    #[test]
+    fn template_step_decorations_follow_path_rules() {
+        for (expression, expected) in [
+            ("«foo»[]", r#""foo""#),
+            ("«foo»[][0]", r#"["foo"]"#),
+            ("«foo»#$i[]", r#"["foo"]"#),
+            (r#"«foo»#$i{"k":$i}"#, r#"{"k":0}"#),
+            ("[1].«item {$}»[]", r#"["item 1"]"#),
+            ("[1].«item {$}»#$i.[$, $i]", r#"["item 1",0]"#),
+            ("[1].«item {$}»#$i[0].[$, $i]", r#"["item 1",0]"#),
+            ("[1].«item {$}»@$item.[$, $item]", r#"[1,"item 1"]"#),
+        ] {
+            assert_eq!(
+                eval_simple(expression).to_json_string(),
+                expected,
+                "{expression}"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_template_evaluation_grows_the_stack() {
+        let depth = 490;
+        let expression = format!("{}7{}", "«{".repeat(depth), "}»".repeat(depth));
+        assert_eq!(eval_simple(&expression).as_str(), Some("7"));
     }
 
     #[test]
@@ -3331,45 +2997,49 @@ mod tests {
         );
     }
 
-    // ── Mid-path group-by hoisting (jsntrs-5lw.3) ─────────────────
-
-    /// `{` binds looser than `.`, so `a.b{"k": $}.c` parses with the group
-    /// on an inner dot node, where path flattening used to drop it (the
-    /// expression evaluated as a plain `a.b.c`). The group hoists onto the
-    /// flattened path and applies once, to the whole path's result — all
-    /// expectations jsonata-js 2.x-verified.
     #[test]
-    fn group_by_on_a_mid_path_dot_applies_to_the_whole_path() {
+    fn grouping_ends_the_path_and_provides_the_next_context() {
         let d1 = r#"{"a": {"b": {"c": 7}}}"#;
         let d2 = r#"{"a": [{"b": {"c": 1}}, {"b": {"c": 2}}]}"#;
+        assert!(eval_with_data(r#"a.b{"k": $}.c"#, d1).is_undefined());
+        assert_eq!(eval_with_data(r#"a.b{"k": $}.k.c"#, d1), Value::Number(7.0));
         assert_eq!(
-            eval_with_data(r#"a.b{"k": $}.c"#, d1),
-            eval_simple(r#"{"k": 7}"#)
+            eval_with_data(r#"a.b{"k": $}.k[0].c"#, d2),
+            Value::Number(1.0)
         );
-        // Grouping happens after the last step, so all items land on "k".
-        assert_eq!(
-            eval_with_data(r#"a.b{"k": $}.c"#, d2),
-            eval_simple(r#"{"k": [1, 2]}"#)
-        );
-        // A predicate on a later step still runs before the group.
-        assert_eq!(
-            eval_with_data(r#"a.b{"k": $}.c[0]"#, d2),
-            eval_simple(r#"{"k": [1, 2]}"#)
-        );
-        // The grouped object is what the path yields.
-        assert_eq!(
-            eval_with_data(r#"(a.b{"k": $}.c).k"#, d1),
-            Value::Number(7.0)
-        );
-        // A trailing group on the whole chain is unchanged.
         assert_eq!(
             eval_with_data(r#"a.b.c{"k": $}"#, d1),
             eval_simple(r#"{"k": 7}"#)
         );
-        // Two groups in one chain are S0210, wherever they sit.
-        for expr in [r#"a.b{"k": $}.c{"j": $}"#, r#"a.b{"k": $}.c.d{"j": $}"#] {
-            let err = crate::Expression::compile(expr).expect_err("should not compile");
-            assert_eq!(err.code, "S0210", "for {expr}");
-        }
+        let duplicate = crate::Expression::compile(r#"a.b{"k": $}{"j": $}"#)
+            .expect_err("consecutive grouping stages need a map between them");
+        assert_eq!(duplicate.code, "S0210");
+    }
+
+    #[test]
+    fn empty_tuple_reduction_still_supplies_a_group_object() {
+        let data = r#"{"nested":{"a":[]}}"#;
+        assert_eq!(
+            eval_with_data(r#"nested.a#$i{"g": $i}.($exists($i))"#, data),
+            Value::Bool(false)
+        );
+        assert_eq!(
+            eval_with_data(r#"nested.a#$i{"g": $i}.[$]"#, data),
+            eval_simple("[{}]")
+        );
+    }
+
+    #[test]
+    fn group_object_has_no_parent_but_its_children_do() {
+        let source = r#"outer.(a{"count": $count($)}.%.id)"#;
+        let err = crate::Expression::compile(source).expect_err("a group object has no parent");
+        assert_eq!(err.code, "S0217");
+        assert_eq!(
+            eval_with_data(
+                r#"outer.(a{"count": $count($)}.count.%.count)"#,
+                r#"{"id":"root","outer":{"a":[2,3]}}"#,
+            ),
+            Value::Number(2.0)
+        );
     }
 }

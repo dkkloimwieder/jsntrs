@@ -72,7 +72,7 @@ _engine_build() {
   case "$id" in
     jsntrs)
       (cd "$BENCH_LIB_ROOT" \
-        && cargo build --release -p jsntrs --features bench-bin --bin jsntrs-bench) \
+        && cargo build --release -p jsntrs --features bench-bin,mimalloc-alloc --bin jsntrs-bench) \
         >"$log" 2>&1
       ;;
     jsntrs-wasi)

@@ -18,10 +18,9 @@ That is unusually strong documentation for JSONata: an affirmative statement
 that a builtin throws on a *value* rather than a type. It is what every case in
 this group rests on.
 
-What the documentation does **not** give is a code, because it publishes no
-error-code page at all — see `docs/behaviors.md` §2.0, which lists the six codes
-that appear anywhere on the site and why only `S0217` is a language rule. So the
-`D3001` / `D1001` split here is jsntrs' own spelling of a documented throw:
+The `$string` documentation specifies the error condition. The fixtures
+use the codes that jsntrs emits for each input shape.
+[Error-code provenance](../../../docs/behaviors.md#20-what-the-specification-actually-requires-provenance)
 
 | shape | code |
 |---|---|
@@ -29,7 +28,7 @@ that appear anywhere on the site and why only `S0217` is a language rule. So the
 | array or object *containing* a non-finite number | `D1001` |
 
 The split is inherited vocabulary, recorded in `docs/behaviors.md` §1.3 together
-with one deliberate deviation — jsonata-js renders a composite member that is
+with one deliberate deviation — jsonata-js 2.2.2 renders a composite member that is
 `NaN` as `null` instead of throwing, because its `isNumeric` returns false
 before the `!isFinite` guard is reached; jsntrs raises `D1001` for either.
 **This group deliberately does not exercise that case**, so nothing here pins

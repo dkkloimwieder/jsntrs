@@ -9,6 +9,8 @@ mod parse;
 mod tz;
 mod words;
 
+use std::cell::Cell;
+
 use crate::error::{JsonataError, JsonataResult};
 use crate::value::Value;
 
@@ -16,9 +18,31 @@ use format::{format_default_iso, format_with_picture};
 use parse::{parse_iso_to_millis, parse_with_picture};
 use tz::parse_tz;
 
-/// Get current time as milliseconds since Unix epoch.
-/// Uses std::time on native/WASI, js_sys::Date::now() on browser WASM.
+thread_local! {
+    static EVALUATION_MILLIS: Cell<Option<i64>> = const { Cell::new(None) };
+}
+
+/// All time functions in one synchronous evaluation read the same instant.
+/// A host callback can start a separate evaluation on the same thread.
+pub(crate) struct EvaluationTime(Option<i64>);
+
+impl EvaluationTime {
+    pub(crate) fn start() -> Self {
+        Self(EVALUATION_MILLIS.replace(Some(system_millis())))
+    }
+}
+
+impl Drop for EvaluationTime {
+    fn drop(&mut self) {
+        EVALUATION_MILLIS.set(self.0);
+    }
+}
+
 fn current_millis() -> i64 {
+    EVALUATION_MILLIS.get().unwrap_or_else(system_millis)
+}
+
+fn system_millis() -> i64 {
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
         std::time::SystemTime::now()

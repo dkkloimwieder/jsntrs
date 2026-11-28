@@ -4,9 +4,11 @@
 //! walking, tuple-stream steps, and the `@`/`#` binding helpers.
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::error::{JsonataError, JsonataResult};
 use crate::parser::ast::{push_children, static_flags};
+use crate::parser::process::is_reduce_boundary;
 use crate::parser::{AstArena, Expr, NodeId};
 use crate::parser::{BinaryOp, SortTerm, UnaryOp};
 use crate::value::{Sequence, Value};
@@ -17,13 +19,13 @@ use super::subscript::{all_numeric_indices, floor_index, numeric_index};
 use super::{
     FunctionValue, JOIN_FLAG, PARENT_BINDING, PARENT_SHADOW, call_function, compare_sort_terms,
     descendant_lookup, eval_name, eval_no_stack_check, eval_operand, eval_variable,
-    mark_keep_singleton, parent_out_of_context,
+    eval_with_stack_check, mark_keep_singleton, parent_out_of_context,
 };
 
 // ── Path evaluation (simplified for Phase 5) ────────────────────────
 
 pub(super) fn eval_path(
-    arena: &AstArena,
+    arena: &Arc<AstArena>,
     node: NodeId,
     input: &Value,
     env: &Rc<Environment>,
@@ -38,25 +40,46 @@ pub(super) fn eval_path(
         _ => unreachable!("eval_path is dispatched only for Expr::Path nodes"),
     };
 
-    if steps.is_empty() {
+    let (reduction, steps) = split_path_at_reduce(arena, &steps);
+    let reduced = reduction
+        .map(|step| eval_with_stack_check(arena, step, input, env))
+        .transpose()?;
+    if steps.is_empty() || reduced.as_ref().is_some_and(Value::is_undefined) {
         return Ok(Value::Undefined);
     }
+    let input = reduced.as_ref().unwrap_or(input);
 
-    if path_has_tuple_step(arena, &steps) {
+    if path_has_tuple_step(arena, steps) {
         return eval_path_tuple(
             arena,
-            &steps,
+            steps,
             keep_singleton_array,
             group.as_ref(),
             input,
             env,
         );
     }
-    eval_path_simple(arena, &steps, keep_singleton_array, input, env)
+    eval_path_simple(arena, steps, keep_singleton_array, input, env)
+}
+
+/// Evaluate a grouped prefix before beginning a new path in the original
+/// environment. Tuple bindings made while reducing belong to the prefix.
+pub(super) fn split_path_at_reduce<'a>(
+    arena: &AstArena,
+    steps: &'a [NodeId],
+) -> (Option<NodeId>, &'a [NodeId]) {
+    if let Some((&first, remaining)) = steps.split_first()
+        && !remaining.is_empty()
+        && is_reduce_boundary(arena, first)
+    {
+        return (Some(first), remaining);
+    }
+    (None, steps)
 }
 
 /// Check whether any path step requires tuple-aware evaluation (#$var index bindings, @$var focus, or % parent refs).
 pub(super) fn path_has_tuple_step(arena: &AstArena, steps: &[NodeId]) -> bool {
+    let (_, steps) = split_path_at_reduce(arena, steps);
     steps
         .iter()
         .any(|&step| node_has_index_binding(arena, step) || node_has_parent_ref(arena, step))
@@ -84,6 +107,7 @@ pub(super) fn node_has_index_binding(arena: &AstArena, node: NodeId) -> bool {
         Expr::Binary { index: Some(_), .. } | Expr::Binary { focus: Some(_), .. } => true,
         Expr::Sort { index: Some(_), .. } | Expr::Sort { focus: Some(_), .. } => true,
         Expr::Block { index: Some(_), .. } | Expr::Block { focus: Some(_), .. } => true,
+        Expr::Template { index: Some(_), .. } | Expr::Template { focus: Some(_), .. } => true,
         Expr::Binary { op, lhs, rhs, .. } if *op == BinaryOp::Subscript => {
             let lhs = *lhs;
             let rhs = *rhs;
@@ -143,7 +167,7 @@ fn extract_step_group(arena: &AstArena, step: NodeId) -> Option<crate::parser::G
 /// Evaluate a path step, bypassing any group expression attached to it.
 /// This is used in tuple-aware evaluation where groups are applied at the end.
 fn eval_path_step_no_group(
-    arena: &AstArena,
+    arena: &Arc<AstArena>,
     step: NodeId,
     input: &Value,
     env: &Rc<Environment>,
@@ -189,7 +213,7 @@ fn eval_path_step_no_group(
 /// contains navigation (non-variable inner expr), expands it in tuple mode first
 /// to preserve parent bindings.
 fn eval_tuple_sort_step(
-    arena: &AstArena,
+    arena: &Arc<AstArena>,
     expr: NodeId,
     terms: &[SortTerm],
     ctxs: Vec<(Value, Rc<Environment>)>,
@@ -197,10 +221,12 @@ fn eval_tuple_sort_step(
     let needs_navigation = !expr.is_empty() && !matches!(arena.get(expr), Expr::Variable { .. });
     let sorted_ctxs = if needs_navigation {
         let mut inner_ctxs: Vec<(Value, Rc<Environment>)> = Vec::new();
+        let reduced_operand = is_reduce_boundary(arena, expr);
         for (val, ctx_env) in &ctxs {
             if let Expr::Path {
                 steps: inner_steps, ..
             } = arena.get(expr)
+                && !reduced_operand
             {
                 let inner_steps = inner_steps.clone();
                 let expanded =
@@ -210,10 +236,14 @@ fn eval_tuple_sort_step(
                 let result = eval_no_stack_check(arena, expr, val, ctx_env)?;
                 if !result.is_undefined() {
                     let items = flatten_to_vec(result);
+                    if reduced_operand {
+                        inner_ctxs.extend(items.into_iter().map(|item| (item, Rc::clone(ctx_env))));
+                        continue;
+                    }
                     let (index_var, focus_var) = get_step_bindings(arena, expr);
                     let is_join = focus_var.is_some();
                     for (j, elem) in items.iter().enumerate() {
-                        let child_env = Environment::new_child(Rc::clone(ctx_env));
+                        let child_env = ctx_env.subscope();
                         child_env.bind(PARENT_BINDING, val.clone());
                         if is_join {
                             child_env.bind(JOIN_FLAG, Value::Bool(true));
@@ -260,10 +290,7 @@ fn eval_tuple_parent_step(
                 }
                 return Err(parent_out_of_context());
             }
-            let mut parent_env = binding_env
-                .parent()
-                .cloned()
-                .unwrap_or_else(|| binding_env.clone());
+            let mut parent_env = binding_env.parent().unwrap_or_else(|| binding_env.clone());
             if binding_env.lookup_direct(JOIN_FLAG).is_some() {
                 loop {
                     if parent_env.lookup_direct(JOIN_FLAG).is_none() {
@@ -273,7 +300,7 @@ fn eval_tuple_parent_step(
                         Environment::lookup_with_env(&parent_env, PARENT_BINDING)
                     {
                         if value_ptr_eq(&pv, &parent_val) {
-                            parent_env = pe.parent().cloned().unwrap_or_else(|| pe.clone());
+                            parent_env = pe.parent().unwrap_or_else(|| pe.clone());
                         } else {
                             break;
                         }
@@ -295,7 +322,7 @@ fn eval_tuple_parent_step(
 /// Processes `books@$b[pred][idx]`: first applies the inner join-filter to collect
 /// tuples, then applies the outer subscript to the entire tuple collection.
 fn eval_tuple_compound_join(
-    arena: &AstArena,
+    arena: &Arc<AstArena>,
     ctxs: &[(Value, Rc<Environment>)],
     inner_lhs: NodeId,
     inner_rhs: NodeId,
@@ -338,7 +365,7 @@ type TupleCtx = (Value, Rc<Environment>);
 /// Maintains a list of (value, env) contexts so that position variables bound
 /// at one step remain accessible in all subsequent steps.
 fn eval_path_tuple(
-    arena: &AstArena,
+    arena: &Arc<AstArena>,
     steps: &[NodeId],
     keep_singleton_array: bool,
     group: Option<&crate::parser::GroupExpr>,
@@ -348,9 +375,8 @@ fn eval_path_tuple(
     // Each context pairs a value with the env it was produced under.
     let mut ctxs: Vec<TupleCtx> = vec![(input.clone(), env.clone())];
 
-    // Detect the first step-level group expression; it will be applied at the
-    // end via eval_tuple_group instead of during per-element evaluation.
-    let final_group = steps.iter().find_map(|&s| extract_step_group(arena, s));
+    // A one-step path can carry its group directly on the step.
+    let final_group = steps.last().and_then(|&s| extract_step_group(arena, s));
 
     for (step_idx, &step) in steps.iter().enumerate() {
         // Sort steps apply globally to all tuples at once and may legitimately
@@ -363,7 +389,7 @@ fn eval_path_tuple(
         }
         ctxs = eval_tuple_step(arena, step, step_idx, &ctxs, keep_singleton_array)?;
         if ctxs.is_empty() {
-            return Ok(Value::Undefined);
+            break;
         }
     }
 
@@ -377,10 +403,10 @@ fn eval_path_tuple(
 }
 
 /// Evaluate one non-sort path step across all tuple contexts, dispatching to
-/// the special forms (%, %[pred], block forms, joins) before the general
+/// the special forms (`%`, `%[pred]`, block forms, joins) before the general
 /// per-element expansion.
 fn eval_tuple_step(
-    arena: &AstArena,
+    arena: &Arc<AstArena>,
     step: NodeId,
     step_idx: usize,
     ctxs: &[TupleCtx],
@@ -470,6 +496,7 @@ fn eval_tuple_step(
             && let Expr::Path {
                 steps: inner_steps, ..
             } = arena.get(expressions[0])
+            && !is_reduce_boundary(arena, expressions[0])
         {
             let inner_steps = inner_steps.clone();
             return expand_path_tuple(arena, &inner_steps, ctxs);
@@ -479,10 +506,10 @@ fn eval_tuple_step(
     eval_tuple_general_step(arena, step, step_idx, ctxs, keep_singleton_array)
 }
 
-/// %[predicate] step: navigate to the parent first, then apply the predicate
-/// in the parent's own env (so nested % inside it refers to the grandparent).
+/// Evaluate `%[predicate]` in the parent's environment. A nested `%`
+/// inside the predicate refers to the grandparent.
 fn eval_tuple_parent_pred_step(
-    arena: &AstArena,
+    arena: &Arc<AstArena>,
     rhs: NodeId,
     ctxs: &[TupleCtx],
 ) -> JsonataResult<Vec<TupleCtx>> {
@@ -500,10 +527,7 @@ fn eval_tuple_parent_pred_step(
             }
             return Err(parent_out_of_context());
         }
-        let parent_env = binding_env
-            .parent()
-            .cloned()
-            .unwrap_or_else(|| binding_env.clone());
+        let parent_env = binding_env.parent().unwrap_or_else(|| binding_env.clone());
         parents.push((parent_val, parent_env));
     }
     filter_tuple_ctxs(arena, rhs, parents)
@@ -536,7 +560,7 @@ fn eval_tuple_parent_pred_step(
 /// documentation makes `[0]` the first parent and `[1]` the second
 /// (jsntrs-vjs).
 fn filter_tuple_ctxs(
-    arena: &AstArena,
+    arena: &Arc<AstArena>,
     rhs: NodeId,
     ctxs: Vec<TupleCtx>,
 ) -> JsonataResult<Vec<TupleCtx>> {
@@ -574,7 +598,7 @@ fn filter_tuple_ctxs(
 /// bindings, then apply the predicate per-tuple.
 /// Example: (Account.Order.Product)[%.OrderID='order104'].SKU
 fn eval_tuple_block_pred_step(
-    arena: &AstArena,
+    arena: &Arc<AstArena>,
     lhs: NodeId,
     rhs: NodeId,
     ctxs: &[TupleCtx],
@@ -588,6 +612,7 @@ fn eval_tuple_block_pred_step(
                 && let Expr::Path {
                     steps: inner_steps, ..
                 } = arena.get(expressions[0])
+                && !is_reduce_boundary(arena, expressions[0])
             {
                 let inner_steps = inner_steps.clone();
                 tuple_ctxs =
@@ -619,10 +644,10 @@ fn eval_tuple_block_pred_step(
     Ok(next_ctxs)
 }
 
-/// Focus-join subscript step (lhs@$focus[pred]): delegate to the join filter
-/// and bind the post-filter #$var index if the subscript node carries one.
+/// Apply the join filter for `lhs@$focus[pred]`. If the subscript node has
+/// a `#$var` index, bind it after filtering.
 fn eval_tuple_join_step(
-    arena: &AstArena,
+    arena: &Arc<AstArena>,
     ctxs: &[TupleCtx],
     lhs: NodeId,
     rhs: NodeId,
@@ -643,7 +668,7 @@ fn eval_tuple_join_step(
 /// results, and create a child env per element carrying the % parent binding
 /// and any #$var/@$var bindings.
 fn eval_tuple_general_step(
-    arena: &AstArena,
+    arena: &Arc<AstArena>,
     step: NodeId,
     step_idx: usize,
     ctxs: &[TupleCtx],
@@ -679,7 +704,7 @@ fn eval_tuple_general_step(
         let items = flatten_to_vec(result);
 
         for (j, elem) in items.iter().enumerate() {
-            let child_env = Environment::new_child(Rc::clone(ctx_env));
+            let child_env = ctx_env.subscope();
             // Bind parent context (for % operator), unless this is a root step.
             if !skip_parent {
                 child_env.bind(PARENT_BINDING, val.clone());
@@ -726,11 +751,23 @@ fn collect_tuple_results(ctxs: &[TupleCtx], keep_singleton_array: bool) -> Value
 /// Expand a sequence of path steps in tuple mode, preserving parent bindings.
 /// Port of Go's `expandPathTuple`.
 fn expand_path_tuple(
-    arena: &AstArena,
+    arena: &Arc<AstArena>,
     steps: &[NodeId],
     ctxs: &[(Value, Rc<Environment>)],
 ) -> Result<Vec<(Value, Rc<Environment>)>, JsonataError> {
-    let mut current = ctxs.to_vec();
+    let (reduction, steps) = split_path_at_reduce(arena, steps);
+    let mut current = if let Some(step) = reduction {
+        let mut reduced = Vec::new();
+        for (value, env) in ctxs {
+            let value = eval_with_stack_check(arena, step, value, env)?;
+            if !value.is_undefined() {
+                reduced.push((value, Rc::clone(env)));
+            }
+        }
+        reduced
+    } else {
+        ctxs.to_vec()
+    };
     for &step in steps {
         let mut next: Vec<(Value, Rc<Environment>)> = Vec::new();
         for (val, ctx_env) in &current {
@@ -746,7 +783,7 @@ fn expand_path_tuple(
             let is_join = focus_var.is_some();
             let items = flatten_to_vec(result);
             for (j, elem) in items.iter().enumerate() {
-                let child_env = Environment::new_child(Rc::clone(ctx_env));
+                let child_env = ctx_env.subscope();
                 child_env.bind(PARENT_BINDING, val.clone());
                 if is_join {
                     child_env.bind(JOIN_FLAG, Value::Bool(true));
@@ -773,7 +810,7 @@ fn expand_path_tuple(
 /// bind focus_var (and optionally index_var) in a child env, then keep only contexts
 /// whose predicate evaluates to true. Port of Go's evalJoinFilter.
 fn eval_join_filter(
-    arena: &AstArena,
+    arena: &Arc<AstArena>,
     ctxs: &[(Value, Rc<Environment>)],
     mut dst: Vec<(Value, Rc<Environment>)>,
     left_node: NodeId,
@@ -792,7 +829,7 @@ fn eval_join_filter(
         }
         let items = flatten_to_vec(left_result);
         for (j, item) in items.iter().enumerate() {
-            let child_env = Environment::new_child(Rc::clone(ctx_env));
+            let child_env = ctx_env.subscope();
             child_env.bind(PARENT_BINDING, val.clone());
             child_env.bind(JOIN_FLAG, Value::Bool(true));
             child_env.bind(focus_var, item.clone());
@@ -842,7 +879,9 @@ pub(super) fn get_step_bindings(
         Expr::Name { index, focus, .. } => (index.clone(), focus.clone()),
         Expr::Variable { index, focus, .. } => (index.clone(), focus.clone()),
         Expr::Sort { index, focus, .. } => (index.clone(), focus.clone()),
-        Expr::Block { index, focus, .. } => (index.clone(), focus.clone()),
+        Expr::Block { index, focus, .. } | Expr::Template { index, focus, .. } => {
+            (index.clone(), focus.clone())
+        }
         Expr::Binary {
             op,
             lhs,
@@ -867,6 +906,11 @@ pub(super) fn get_step_bindings(
                     ..
                 }
                 | Expr::Sort {
+                    index: li,
+                    focus: lf,
+                    ..
+                }
+                | Expr::Template {
                     index: li,
                     focus: lf,
                     ..
@@ -917,7 +961,7 @@ pub(super) fn value_ptr_eq(a: &Value, b: &Value) -> bool {
 
 /// Simple (non-tuple) path evaluation: thread each step's result into the next.
 fn eval_path_simple(
-    arena: &AstArena,
+    arena: &Arc<AstArena>,
     steps: &[NodeId],
     keep_singleton_array: bool,
     input: &Value,
@@ -988,7 +1032,7 @@ fn drop_step_keep_singleton(result: &mut Value) {
 
 /// Evaluate a single path step, handling auto-mapping over arrays.
 pub(super) fn eval_path_step(
-    arena: &AstArena,
+    arena: &Arc<AstArena>,
     step: NodeId,
     input: &Value,
     env: &Rc<Environment>,
@@ -1152,14 +1196,12 @@ fn eval_mapped_call_step(
 /// Evaluate a function call step in path context.
 /// For lambdas, prepend the path element as the first argument.
 ///
-/// A bare function path step (`items.$uppercase(name)`) is a *call site*, so
-/// it owes a `SignedBuiltin` callee the same signature validation and
-/// coercion that [`eval_function`] performs for every other call site — the
-/// reference implementation validates in `apply()`, which every invocation
-/// funnels through. Skipping it let `items.$uppercase(name, 1)` return
-/// `"ALICE"` instead of raising `T0410` (jsntrs-p0v.7).
+/// For a built-in function with a signature, apply the same argument checks
+/// and conversions as [`eval_function`](super::functions::eval_function).
+/// For example, `items.$uppercase(name, 1)` must raise `T0410` for the
+/// extra argument.
 fn eval_path_function_step(
-    arena: &AstArena,
+    arena: &Arc<AstArena>,
     step: NodeId,
     item: &Value,
     env: &Rc<Environment>,
@@ -1197,7 +1239,7 @@ fn eval_path_function_step(
     }
 
     // For lambdas, prepend path element when fewer args than params.
-    if let FunctionValue::Lambda(ref lam) = *func
+    if let FunctionValue::Lambda(lam) = func.unrooted()
         && args.len() < lam.params.len()
     {
         args.insert(0, item.clone());
@@ -1205,7 +1247,7 @@ fn eval_path_function_step(
 
     // Same signature gate as `eval_function` (a lambda never reaches it —
     // `call_function` validates a lambda's own signature further in).
-    if let FunctionValue::SignedBuiltin { signature, .. } = &*func {
+    if let FunctionValue::SignedBuiltin { signature, .. } = func.unrooted() {
         let (coerced, return_undefined) =
             super::process_call_args(signature, &args).map_err(|e| e.or_token(name))?;
         if return_undefined {

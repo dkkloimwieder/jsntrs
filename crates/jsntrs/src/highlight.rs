@@ -4,7 +4,8 @@
 //! driving CodeMirror decorations via WASM.
 
 use crate::error::JsonataError;
-use crate::parser::ast::{AstArena, Expr, GroupExpr, NodeId, UnaryOp};
+use crate::lexer::TEMPLATE_DELIMITER_LEN;
+use crate::parser::ast::{AstArena, Expr, GroupExpr, NodeId, TemplatePart, UnaryOp};
 use crate::parser::{Parser, process_ast};
 
 /// Semantic token type for highlighting.
@@ -55,27 +56,35 @@ pub struct HlSpan {
 /// Tokenize an expression for syntax highlighting.
 /// Returns a JSON string: `[[start, end, "type"], ...]`, where `start`
 /// and `end` are UTF-8 byte offsets into `expr` (not char indices).
+/// Template delimiters and literal text use `string`, and interpolation
+/// braces use `bracket`.
 ///
 /// # Errors
 /// Returns `JsonataError` if the expression fails to parse.
 pub fn highlight(expr: &str) -> Result<String, JsonataError> {
     // Parse and walk AST for semantic tokens first.
-    let (mut arena, root) = Parser::parse(expr)?;
-    let root = process_ast(&mut arena, root)?;
+    let mut parsed = Parser::parse_with_comments(expr)?;
+    let root = process_ast(&mut parsed.arena, parsed.root)?;
 
     let mut spans = Vec::new();
     if !root.is_empty() {
-        let mut walker = HlWalker::new(&arena, expr);
+        let mut walker = HlWalker::new(&parsed.arena, expr);
         walker.walk(root);
         spans = walker.spans;
     }
 
-    // Comments are stripped by the lexer — recover them lexically, treating
-    // the walker's token spans as opaque: a "/*" inside a regex literal or
-    // backtick-quoted name is not a comment.
-    let mut comments = Vec::new();
-    extract_comment_spans(expr, &spans, &mut comments);
-    spans.extend(comments);
+    spans.extend(
+        parsed
+            .comments
+            .root
+            .into_iter()
+            .chain(parsed.comments.interpolations.into_values().flatten())
+            .map(|range| HlSpan {
+                start: range.start,
+                end: range.end,
+                typ: HlType::Comment,
+            }),
+    );
 
     // Sort by start position
     spans.sort_by_key(|s| s.start);
@@ -96,56 +105,6 @@ pub fn highlight(expr: &str) -> Result<String, JsonataError> {
     }
     out.push(']');
     Ok(out)
-}
-
-fn extract_comment_spans(src: &str, token_spans: &[HlSpan], spans: &mut Vec<HlSpan>) {
-    let bytes = src.as_bytes();
-    let mut regions: Vec<(usize, usize)> = token_spans.iter().map(|t| (t.start, t.end)).collect();
-    regions.sort_unstable();
-    let mut r = 0;
-    let mut i = 0;
-    while i + 1 < bytes.len() {
-        // Jump over any real token containing this position.
-        while r < regions.len() && regions[r].1 <= i {
-            r += 1;
-        }
-        if r < regions.len() && regions[r].0 <= i {
-            i = regions[r].1;
-            continue;
-        }
-        if bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            let start = i;
-            i += 2;
-            while i + 1 < bytes.len() {
-                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                    i += 2;
-                    break;
-                }
-                i += 1;
-            }
-            spans.push(HlSpan {
-                start,
-                end: i,
-                typ: HlType::Comment,
-            });
-        } else if bytes[i] == b'"' || bytes[i] == b'\'' {
-            let quote = bytes[i];
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == quote {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-        } else {
-            i += 1;
-        }
-    }
 }
 
 struct HlWalker<'a> {
@@ -183,34 +142,10 @@ impl<'a> HlWalker<'a> {
             }
             return if i < bytes.len() { i + 1 } else { i };
         }
-        let mut i = pos;
-        while i < bytes.len()
-            && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] >= 0x80)
-        {
-            i += 1;
-        }
-        i
-    }
-
-    /// Find the end of a variable starting at `pos` (which points at `$`).
-    fn variable_end(&self, pos: usize) -> usize {
-        let bytes = self.src.as_bytes();
-        if pos >= bytes.len() {
-            return pos;
-        }
-        let mut i = pos + 1; // skip $
-        if i < bytes.len() && bytes[i] == b'$' {
-            return i + 1;
-        } // $$
-        while i < bytes.len()
-            && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] >= 0x80)
-        {
-            i += 1;
-        }
-        if i == pos + 1 {
-            return i;
-        } // bare $
-        i
+        bytes[pos..]
+            .iter()
+            .position(|&byte| crate::lexer::is_stop_char(byte))
+            .map_or(bytes.len(), |len| pos + len)
     }
 
     /// Find the end of a string literal starting at `pos`.
@@ -242,15 +177,21 @@ impl<'a> HlWalker<'a> {
         // `arena` is a shared `&'a` borrow independent of `&mut self`, so
         // nodes are matched in place — no per-node deep clone.
         match self.arena.get(id) {
-            Expr::Name { pos, .. } => {
+            Expr::Name { pos, group, .. } => {
                 let pos = *pos;
                 let end = self.name_end(pos);
                 self.push(pos, end, HlType::Name);
+                self.walk_group(group.as_ref());
             }
             Expr::StringLit { pos, .. } => {
                 let pos = *pos;
                 let end = self.string_end(pos);
                 self.push(pos, end, HlType::String);
+            }
+            Expr::Template {
+                parts, pos, end, ..
+            } => {
+                self.walk_template(parts, *pos, *end);
             }
             Expr::NumberLit { pos, raw, .. } => {
                 let pos = *pos;
@@ -284,7 +225,7 @@ impl<'a> HlWalker<'a> {
             }
             Expr::Variable { pos, group, .. } => {
                 let pos = *pos;
-                let end = self.variable_end(pos);
+                let end = self.name_end(pos);
                 self.push(pos, end, HlType::Variable);
                 self.walk_group(group.as_ref());
             }
@@ -318,10 +259,7 @@ impl<'a> HlWalker<'a> {
                 self.push(pos, pos + 1, HlType::Operator);
             }
             Expr::Path { steps, group, .. } => {
-                for &step in steps {
-                    self.walk(step);
-                }
-                self.walk_group(group.as_ref());
+                self.walk_path(steps, group.as_ref());
             }
             Expr::Binary {
                 op,
@@ -370,9 +308,9 @@ impl<'a> HlWalker<'a> {
                                 self.walk(node);
                             }
                         }
-                        self.walk_group(group.as_ref());
                     }
                 }
+                self.walk_group(group.as_ref());
             }
             Expr::Block {
                 expressions, pos, ..
@@ -466,6 +404,37 @@ impl<'a> HlWalker<'a> {
         }
     }
 
+    fn walk_template(&mut self, parts: &[TemplatePart], pos: usize, end: usize) {
+        self.push(pos, pos + TEMPLATE_DELIMITER_LEN, HlType::String);
+        for part in parts {
+            match part {
+                TemplatePart::Text { source, .. } => {
+                    self.push(source.start, source.end, HlType::String);
+                }
+                TemplatePart::Expr { node, source } => {
+                    self.push(source.start, source.start + 1, HlType::Bracket);
+                    self.walk(*node);
+                    self.push(source.end - 1, source.end, HlType::Bracket);
+                }
+            }
+        }
+        self.push(end - TEMPLATE_DELIMITER_LEN, end, HlType::String);
+    }
+
+    fn walk_path(&mut self, steps: &[NodeId], group: Option<&GroupExpr>) {
+        let mut walk = || {
+            for &step in steps {
+                self.walk(step);
+            }
+            self.walk_group(group);
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        if group.is_some() {
+            return stacker::maybe_grow(crate::STACK_RED_ZONE, crate::STACK_GROW_SIZE, walk);
+        }
+        walk();
+    }
+
     /// Walk a node but emit it as an object key.
     fn walk_as_object_key(&mut self, id: NodeId) {
         if id.is_empty() {
@@ -477,10 +446,11 @@ impl<'a> HlWalker<'a> {
                 let end = self.string_end(pos);
                 self.push(pos, end, HlType::ObjectKey);
             }
-            Expr::Name { pos, .. } => {
+            Expr::Name { pos, group, .. } => {
                 let pos = *pos;
                 let end = self.name_end(pos);
                 self.push(pos, end, HlType::ObjectKey);
+                self.walk_group(group.as_ref());
             }
             // Dynamic keys (expressions) — walk normally
             _ => self.walk(id),
@@ -493,15 +463,11 @@ impl<'a> HlWalker<'a> {
             return;
         }
         match self.arena.get(id) {
-            Expr::Variable { pos, .. } => {
-                let pos = *pos;
-                let end = self.variable_end(pos);
-                self.push(pos, end, HlType::Function);
-            }
-            Expr::Name { pos, .. } => {
+            Expr::Variable { pos, group, .. } | Expr::Name { pos, group, .. } => {
                 let pos = *pos;
                 let end = self.name_end(pos);
                 self.push(pos, end, HlType::Function);
+                self.walk_group(group.as_ref());
             }
             _ => self.walk(id),
         }
@@ -579,6 +545,98 @@ mod tests {
 
         assert!(spans("/* leading */ a + 1").contains(&(0, 13, "comment".into())));
         assert!(spans("a /* mid */ + 1").contains(&(2, 11, "comment".into())));
+    }
+
+    #[test]
+    fn comment_after_a_quote_in_a_name_keeps_its_source_range() {
+        let src = r#"a'b + $c"d /* café */"#;
+        let tokens: Vec<_> = spans(src)
+            .into_iter()
+            .map(|(start, end, kind)| (&src[start..end], kind))
+            .collect();
+        assert_eq!(
+            tokens,
+            [
+                ("a'b", "name".into()),
+                ("+", "operator".into()),
+                (r#"$c"d"#, "variable".into()),
+                ("/* café */", "comment".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn nested_template_spans_use_source_byte_offsets() {
+        let source = r"«𐐀 \{literal\} {<<é {$count(a) + 2 /* café */}>>}{}»";
+        let spans = spans(source);
+        assert!(spans.windows(2).all(|pair| pair[0].1 <= pair[1].0));
+        let tokens: Vec<_> = spans
+            .iter()
+            .map(|(start, end, kind)| (&source[*start..*end], kind.as_str()))
+            .collect();
+        assert_eq!(
+            tokens,
+            [
+                ("«", "string"),
+                (r"𐐀 \{literal\} ", "string"),
+                ("{", "bracket"),
+                ("<<", "string"),
+                ("é ", "string"),
+                ("{", "bracket"),
+                ("$count", "function"),
+                ("a", "name"),
+                ("+", "operator"),
+                ("2", "number"),
+                ("/* café */", "comment"),
+                ("}", "bracket"),
+                (">>", "string"),
+                ("}", "bracket"),
+                ("{", "bracket"),
+                ("}", "bracket"),
+                ("»", "string"),
+            ]
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn source_tools_handle_deep_grouped_paths() {
+        const GROUPS: usize = 4_000;
+        let source = format!("a{}", r#"{"k":$}.k"#.repeat(GROUPS));
+        let formatted = crate::format(&source).unwrap();
+        assert_eq!(formatted, format!("a{}", r#"{"k": $}.k"#.repeat(GROUPS)));
+        let spans = spans(&formatted);
+        assert_eq!(spans.len(), 1 + 3 * GROUPS);
+        for group in [0, GROUPS / 2, GROUPS - 1] {
+            let tokens: Vec<_> = spans[1 + 3 * group..4 + 3 * group]
+                .iter()
+                .map(|(start, end, kind)| (&formatted[*start..*end], kind.as_str()))
+                .collect();
+            assert_eq!(
+                tokens,
+                [("\"k\"", "string"), ("$", "variable"), ("k", "name")]
+            );
+        }
+    }
+
+    #[test]
+    fn grouped_path_spans_survive_formatting() {
+        let source = r#"a.b{"k":$}.k{"j":c}.j"#;
+        let formatted = crate::format(source).unwrap();
+        let tokens = |expression: &str| -> Vec<(String, String)> {
+            spans(expression)
+                .into_iter()
+                .map(|(start, end, kind)| (expression[start..end].to_string(), kind))
+                .collect()
+        };
+        assert_eq!(tokens(source), tokens(&formatted));
+        assert_eq!(
+            tokens(&formatted)
+                .into_iter()
+                .map(|(text, _)| text)
+                .collect::<Vec<_>>(),
+            ["a", "b", "\"k\"", "$", "k", "\"j\"", "c", "j"]
+        );
     }
 
     #[test]

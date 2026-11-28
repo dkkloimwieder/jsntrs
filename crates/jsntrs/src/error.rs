@@ -1,31 +1,30 @@
-//! `JsonataError`: the crate's single error type, its spec code, and the
+//! `JsonataError`: the crate's error type, its diagnostic code, and the
 //! `Display` rendering used everywhere a message is shown to a caller.
 
 use std::fmt;
 
-/// Structured error type matching JSONata spec error codes.
+/// A diagnostic from the parser, evaluator, or Rust API.
 ///
 /// Code prefixes:
 /// - S0xxx: Syntax errors (lexer/parser)
 /// - T0xxx: Type errors (function arguments)
 /// - T1xxx: Type errors (function-specific)
 /// - T2xxx: Type errors (operators)
-/// - D0000: not a JSONata error — malformed JSON *input*, and internal
-///   invariant violations that should be unreachable. Never produced by
-///   evaluating a well-formed input (`docs/behaviors.md` §2.4).
-/// - D1xxx: Domain errors (numeric)
+/// - D0000: malformed input, an invalid stream slot passed to
+///   `replace` or `remove`, or an internal invariant violation.
+/// - D1xxx: Domain errors, including numeric errors and invalid transform targets.
 /// - D2xxx: Domain errors (general)
 /// - D3xxx: Domain errors (function-specific)
-/// - U1001: Stack overflow
+/// - U1001: Evaluator call depth, tail-call iteration, or transform nesting limit.
 ///
 /// The language documentation publishes no error-code page, so which of
 /// these are *specified* and which are inherited from an implementation is
 /// itself a question — `docs/behaviors.md` §2.0 answers it code by code.
 #[derive(Debug, Clone)]
 pub struct JsonataError {
-    /// JSONata spec error code, e.g. `"S0201"` or `"T2010"`.
+    /// Diagnostic code, such as `"S0201"` or `"T2010"`.
     pub code: &'static str,
-    /// Source token the error is attached to, if any (parse errors).
+    /// Token associated with a parse or evaluation error, when available.
     pub token: String,
     /// Offending value rendered as text, if the error carries one.
     pub value: Option<String>,
@@ -36,7 +35,7 @@ pub struct JsonataError {
 }
 
 impl JsonataError {
-    /// Create an error with a spec code and message.
+    /// Create an error with a code and message.
     pub fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code,
@@ -47,7 +46,14 @@ impl JsonataError {
         }
     }
 
-    /// Create an error carrying only a spec code, with no message.
+    pub(crate) fn argument_type_mismatch(position: usize) -> Self {
+        Self::new(
+            "T0410",
+            format!("argument {position} does not match function signature"),
+        )
+    }
+
+    /// Create an error carrying only a code.
     pub fn with_code(code: &'static str) -> Self {
         Self {
             code,

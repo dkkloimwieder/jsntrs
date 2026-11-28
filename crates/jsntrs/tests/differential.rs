@@ -1,27 +1,23 @@
 //! Differential fast-path tests.
 //!
-//! Every pair here is evaluated twice — fast paths enabled, then disabled
-//! via `fast_path::testing` — and both results must be identical, including
-//! the error *code and token*. This guards against the fast-path layer
-//! diverging from the general evaluator (gnata-bec.5).
+//! Every pair runs with fast paths enabled and disabled. Compare the values
+//! in insertion order (INV-KEY-ORDER), or compare the error code and token.
 //!
-//! Comparing the code alone is not enough. `token` is a field of every
-//! JSONata error, the conformance fixtures assert on it, and it names the
-//! operator or call site that failed — so a lift that dispatches without it
-//! changes the answer even when the code is right. That is exactly what
-//! happened once tokens started being attributed (jsntrs-hyj): the mapped
+//! The token identifies the operator or call site that failed. Differential
+//! tests preserve it across implementations within this engine. When tokens
+//! started being attributed (jsntrs-hyj), the mapped
 //! call lift reached `call_function` with no callee name, and
 //! `items.$uppercase(a)` reported `T0410` with token `""` where the general
-//! path — and jsonata 2.2.2 — report `"uppercase"`. [`diverged`] compares
-//! both fields so the next such lift cannot slip through.
+//! path reported `"uppercase"`.
 //!
 //! # Tiers
 //!
 //! A pair only compares two *different* implementations when a lift actually
 //! fires; otherwise both runs are the general evaluator and the case passes
-//! vacuously. `fast_path_testing::hits()` counts the lifts taken (one per
-//! lift decision, at exactly the sites the disable flag guards), so the two
-//! lists below can be told apart and enforced:
+//! vacuously. `fast_path_testing::hits()` counts lift decisions. Where it
+//! records recognition before the caller chooses a dispatch path, a hit
+//! establishes that analysis accepted a shape. The two binding-free API
+//! calls each get their own count.
 //!
 //! - [`CASES`] — at least one lift must fire. A case that stops lifting is
 //!   reported by name, not silently downgraded to a no-op.
@@ -40,19 +36,14 @@
 //!
 //! # Lanes
 //!
-//! Each pair runs through `evaluate` (JSON text, so pure paths take the
+//! Each pair runs through `evaluate` (JSON text, eligible for the
 //! tape lift), `evaluate_value` (pre-parsed input) and `evaluate_with_env`
 //! under an empty custom environment. The last lane exists because bindings
 //! change which lifts are legal: `eval_fast_with_bindings` drops the whole
 //! function class, since `$sum(path)` resolves its callee by name at compile
-//! time and a caller could bind over that name (jsntrs-6wr.4). The lane
-//! pins that merely *carrying* an environment never changes an answer. It
-//! cannot pin the override behaviour itself — an override deliberately
-//! changes the result, so there is nothing to compare against the general
-//! run — and that coverage lives in unit tests instead:
-//! `expression.rs::custom_override_wins_over_top_level_function_fast_path`,
-//! `expression.rs::binding_free_fast_paths_survive_a_custom_env` and
-//! `stream.rs::stream_custom_func_overrides_builtin_fast_path`.
+//! time and a caller could bind over that name (jsntrs-6wr.4). With lifts
+//! disabled, the pre-parsed input is the reference for all three entry
+//! points. Separate expression and stream unit tests exercise overrides.
 //!
 //! # Group-by postfixes (jsntrs-6wr.9)
 //!
@@ -64,8 +55,15 @@
 //! is excluded from both lists any more.
 
 use std::rc::Rc;
+use std::sync::Arc;
 
+use jsntrs::fast_path_testing::{hits, reset_hits, set_fast_paths_disabled};
 use jsntrs::{Environment, Expression, JsonataError, Value, new_custom_env};
+
+#[path = "support/observed_value.rs"]
+mod observed_value;
+
+use observed_value::same_data;
 
 /// Items with clean, homogeneous fields — exercises happy paths.
 const CLEAN: &str = r#"{"items": [
@@ -136,7 +134,7 @@ const NONFINITE_STRINGS: &str = r#"{
     "nan": "NaN",
     "num": "1e2"}"#;
 
-/// $distinct dedup shapes: key-reordered objects are deep_equal, -0 and 0
+/// $distinct dedup shapes: key-reordered objects are `deep_equal`, -0 and 0
 /// compare equal, mixed scalar/object arrays defer (gnata-dx5.10).
 const DISTINCT_SHAPES: &str = r#"{
     "objs": [{"x": 1, "y": 2}, {"y": 2, "x": 1}, {"x": 1, "y": 3}],
@@ -389,6 +387,14 @@ const CASES: &[(&str, &str)] = &[
     ("items.$formatNumber(x, \"0.00;(0.00)\")", SIGNED_ZEROS),
     ("items.$contains(name, \"a\")", CLEAN),
     ("items.$contains(name, \"a\")", HOSTILE),
+    (
+        "$map(items, function($v){$contains($v.name, \"a\")})",
+        CLEAN,
+    ),
+    (
+        "$map(items, function($v){$contains($v.name, \"a\")})",
+        HOSTILE,
+    ),
     ("items.$formatBase(x, 16)", CLEAN),
     ("items.$substring(name, 0, 2)", CLEAN),
     // $pad/$split once had PreparedState twins that exec never matched
@@ -415,6 +421,7 @@ const CASES: &[(&str, &str)] = &[
     ("mixed.v", NESTED),
     ("empty.v", NESTED),
     ("a.b", NESTED),
+    ("a", r#"{"a":{"z":0,"b":[{"2":2,"1":1,"x":3}]}}"#),
     // ── Expression-level FastPath::Comparison ──
     ("a.b.c = 42", NESTED),
     ("a.b.c != 42", NESTED),
@@ -436,6 +443,8 @@ const CASES: &[(&str, &str)] = &[
     ("$average(arr.v)", NESTED),
     ("$length(a.b.s)", NESTED),
     ("$abs(a.b.c)", NESTED),
+    ("$floor(a.b.c)", NESTED),
+    ("$floor(items.x)", r#"{"items":[{"x":-2.25}]}"#),
     ("$ceil(a.b.c)", NESTED),
     ("$number(a.b.c)", NESTED),
     ("$boolean(a.b.missing)", NESTED),
@@ -687,10 +696,9 @@ const CASES: &[(&str, &str)] = &[
     //    used to go f64 → i64 → i32 (the second step wraps: 1e300 became
     //    -1 and rounded to tens) and the radix used to truncate (15.5 was
     //    base 15, not 16). ──
-    //    (An absurd *negative* precision underflows to NaN on both routes,
-    //    which this harness's deep-equal cannot compare; that pair lives in
-    //    `hof_fast::tests::round_fast_path_saturates_extreme_precision_like_the_builtin`.)
+    //    An extreme negative precision underflows to NaN on both routes.
     ("items.$round(x, 1e300)", NUMS),
+    ("items.$round(x, -1e300)", NUMS),
     ("items.$round(x, 1e10)", NUMS),
     ("items.$formatBase(x, 15.5)", CLEAN),
     ("items.$formatBase(x, 2.5)", NUMS),
@@ -721,6 +729,7 @@ const CASES: &[(&str, &str)] = &[
 /// Neither kind runs two implementations, so they are kept out of `CASES`
 /// rather than passing there vacuously.
 const GENERAL_ONLY_CASES: &[(&str, &str)] = &[
+    ("$map(items, function($v){($v.x)})", CLEAN),
     // ── Deferred: aggregates bail on nested arrays, whose per-level
     //    collapse a fold cannot reproduce (gnata-dx5.4) ──
     ("$sum(m.v)", NESTED_ARRAYS),
@@ -822,8 +831,32 @@ const GENERAL_ONLY_CASES: &[(&str, &str)] = &[
     //    validation and coercion (gnata-dx5.6) ──
     ("$map(arr, function($v)<s>{$v.v})", NESTED),
     ("$map(arr, function($v)<o>{$v.v})", NESTED),
+    ("$map(arr, function($v)<s>{$round($v.v)})", NESTED),
+    ("$map(arr, function($v)<o>{$round($v.v)})", NESTED),
     ("$filter(arr, function($v)<n:b>{$v.v > 1})", NESTED),
     ("$filter(arr, function($v)<o:b>{$v.v > 1})", NESTED),
+    // Declined when the callback's parameter bindings change the callee or field.
+    ("$map(arr, function($round){$round($round.v)})", NESTED),
+    ("$map(arr, function($v, $round){$round($v.v)})", NESTED),
+    ("$map(arr, function($v, $v){$v.v})", NESTED),
+    // Dynamic evaluation needs the callback's scope.
+    (
+        r#"$map([{"x":"$v.y","y":42}], function($v){$eval($v.x)})"#,
+        "{}",
+    ),
+    // A concat template can inline a builtin only where that builtin is in scope.
+    (
+        r#"($string := function($x){"custom"}; $map(arr, function($v){$string($v.v) & "!"}))"#,
+        NESTED,
+    ),
+    (
+        r#"$map(arr, function($v, $string){$string($v.v) & "!"})"#,
+        NESTED,
+    ),
+    (
+        r#"$map(arr, function($v){$string($v.v){"k": $} & "!"})"#,
+        NESTED,
+    ),
     // ── Deferred: $distinct dedupes with deep_equal, which a scalar key
     //    cannot reproduce for objects (gnata-dx5.10) ──
     ("$distinct(objs)", DISTINCT_SHAPES),
@@ -969,7 +1002,7 @@ const GENERAL_ONLY_CASES: &[(&str, &str)] = &[
         LAMBDA_ARITY,
     ),
     (
-        r#"( $f := function($a, $b, $c){ $a.x & $b & $c }; items.$f(y) )"#,
+        r"( $f := function($a, $b, $c){ $a.x & $b & $c }; items.$f(y) )",
         LAMBDA_ARITY,
     ),
     (
@@ -1090,9 +1123,8 @@ const GENERAL_ONLY_CASES: &[(&str, &str)] = &[
     ),
     ("items.($string(x){'k': $})", SIGNED),
     ("items.($round(x){'k': $})", CLEAN),
-    // The same postfix reached through the other lifted shapes: a predicate
-    // operand, a homogeneous fixture with no missing field, and a `.()`
-    // field step.
+    // More group postfixes, including one on the callback parameter itself.
+    ("$map(items, function($v){$v{'k': $}.k})", CLEAN),
     ("$filter(items, function($v){$v.x{'k': $} = 3})", SIGNED),
     ("$map(items, function($v){$v.x{'k': $}})", CLEAN),
     ("items.(x{'k': $})", SIGNED),
@@ -1182,18 +1214,9 @@ fn describe(r: &EvalResult) -> String {
     }
 }
 
-/// Compare fast vs general results: equal values, or equal error code *and*
-/// equal error token.
-///
-/// The token is part of the answer, not decoration: a JSONata error is
-/// `{code, token, position, value}`, the conformance fixtures assert on it,
-/// and it is what tells a caller which call site or operator failed. This
-/// used to compare `code` alone, which let a lift that dispatched without
-/// the callee's name — `items.$uppercase(a)` reporting token `""` where the
-/// general path reports `"uppercase"` — pass unnoticed (jsntrs-hyj).
 fn diverged(fast: &EvalResult, general: &EvalResult) -> bool {
     match (fast, general) {
-        (Ok(a), Ok(b)) => !(a.is_undefined() && b.is_undefined()) && !jsntrs::deep_equal(a, b),
+        (Ok(a), Ok(b)) => !same_data(a, b),
         (Err(a), Err(b)) => a.code != b.code || a.token != b.token,
         _ => true,
     }
@@ -1205,18 +1228,13 @@ fn fixture_tag(data: &str) -> String {
     flat.chars().take(56).collect()
 }
 
-/// Run one pair through every lane, fast paths on and then off, appending
-/// any divergence to `mismatches`.
-///
-/// Returns the lifts the binding-free lanes took. The env lane runs after
-/// the tally is read: it drops the function class by design, so counting it
-/// would blur what the tiers mean.
+/// Run one pair through every lane and report the enabled hit counts.
 fn run_case(
     expr: &str,
     data: &str,
     env: &Rc<Environment>,
     mismatches: &mut Vec<String>,
-) -> Option<u64> {
+) -> Option<[u64; 3]> {
     let compiled = match Expression::compile(expr) {
         Ok(c) => c,
         Err(e) => {
@@ -1229,32 +1247,89 @@ fn run_case(
     let input = Value::from_json_str(data)
         .unwrap_or_else(|e| panic!("fixture for {expr:?} is not valid JSON: {e}"));
 
-    jsntrs::fast_path_testing::set_fast_paths_disabled(false);
-    jsntrs::fast_path_testing::reset_hits();
-    let fast_str = compiled.evaluate(data);
-    let fast_val = compiled.evaluate_value(&input);
-    let hits = jsntrs::fast_path_testing::hits();
-    let with_env = compiled.evaluate_with_env(&input, env);
+    let evaluate = || compiled.evaluate(data);
+    let evaluate_value = || compiled.evaluate_value(&input);
+    let evaluate_with_env = || compiled.evaluate_with_env(&input, env);
+    let lanes: [(&str, &dyn Fn() -> EvalResult); 3] = [
+        ("evaluate", &evaluate),
+        ("evaluate_value", &evaluate_value),
+        ("evaluate_with_env", &evaluate_with_env),
+    ];
 
-    jsntrs::fast_path_testing::set_fast_paths_disabled(true);
-    let general = compiled.evaluate_value(&input);
-    jsntrs::fast_path_testing::set_fast_paths_disabled(false);
+    reset_hits();
+    set_fast_paths_disabled(true);
+    let general = evaluate_value();
+    set_fast_paths_disabled(false);
+    assert_eq!(hits(), 0, "{expr} lifted with fast paths disabled");
 
-    for (lane, result) in [
-        ("evaluate", &fast_str),
-        ("evaluate_value", &fast_val),
-        ("evaluate_with_env", &with_env),
-    ] {
-        if diverged(result, &general) {
+    let mut lane_hits = [0; 3];
+    for ((lane, evaluate), count) in lanes.into_iter().zip(&mut lane_hits) {
+        reset_hits();
+        let fast = evaluate();
+        *count = hits();
+
+        if diverged(&fast, &general) {
             mismatches.push(format!(
-                "{expr}\n  data:    {data}\n  fast:    {} ({lane})\n  general: {}",
-                describe(result),
+                "{expr} ({lane})\n  data:    {data}\n  fast:    {}\n  general: {}",
+                describe(&fast),
                 describe(&general)
             ));
         }
     }
 
-    Some(hits)
+    Some(lane_hits)
+}
+
+#[test]
+fn result_comparison_preserves_nested_order_and_distinguishes_number_kinds() {
+    let ordered = Value::from_json_str(r#"[{"outer":{"z":1,"a":2}}]"#).unwrap();
+    let reordered = Value::from_json_str(r#"[{"outer":{"a":2,"z":1}}]"#).unwrap();
+    assert!(diverged(&Ok(ordered), &Ok(reordered)));
+    assert!(!diverged(
+        &Ok(Value::Number(f64::NAN)),
+        &Ok(Value::Number(f64::NAN))
+    ));
+    for (left, right) in [
+        (Value::Number(f64::NAN), Value::Null),
+        (
+            Value::Number(f64::INFINITY),
+            Value::Number(f64::NEG_INFINITY),
+        ),
+        (Value::Undefined, Value::Null),
+    ] {
+        assert!(diverged(&Ok(left), &Ok(right)));
+    }
+}
+
+#[test]
+fn duplicate_json_keys_use_the_last_value_in_all_input_lanes() {
+    for (source, data, expected) in [
+        ("n", r#"{"n":1,"\u006e":2}"#, Some("2")),
+        ("a", r#"{"a":{"b":1},"a":null}"#, Some("null")),
+        ("a.b", r#"{"a":{"b":1},"a":null}"#, None),
+        (
+            "a.b",
+            r#"{"a":{"b":{"z":1,"a":2},"b":{"z":4,"a":5,"z":6}}}"#,
+            Some(r#"{"z":6,"a":5}"#),
+        ),
+        (
+            "rows.v",
+            r#"{"rows":[{"v":1,"v":2},{"v":{"k":3},"v":null},{"v":4}]}"#,
+            Some("[2,null,4]"),
+        ),
+    ] {
+        let expr = Expression::compile(source).unwrap();
+        let input = Value::from_json_str(data).unwrap();
+        let value = expr.evaluate_value(&input).unwrap();
+        let text = expr.evaluate(data).unwrap();
+        let bytes = expr.evaluate_bytes(data.as_bytes()).unwrap();
+
+        for (lane, actual) in [("Value", &value), ("text", &text), ("bytes", &bytes)] {
+            let json = (!actual.is_undefined()).then(|| actual.to_json_string());
+            assert_eq!(json.as_deref(), expected, "{lane}: {source} on {data}");
+            assert!(same_data(actual, &value), "{lane}: {source} on {data}");
+        }
+    }
 }
 
 fn assert_no_mismatches(mismatches: &[String]) {
@@ -1267,24 +1342,62 @@ fn assert_no_mismatches(mismatches: &[String]) {
 }
 
 #[test]
+fn map_concat_uses_custom_substring_binding() {
+    let expression =
+        Expression::compile(r#"$map(items, function($v){$substring($v.name, 1) & "!"})"#).unwrap();
+    let substring: jsntrs::CustomFunc = Arc::new(|_, _| Ok(Value::String("custom".into())));
+    let actual = expression
+        .evaluate_with_custom_funcs(CLEAN, &[("substring".into(), substring)])
+        .unwrap();
+    let expected = Value::from_json_str(r#"["custom!", "custom!", "custom!"]"#).unwrap();
+    assert!(actual.deep_equal(&expected), "got {actual:?}");
+}
+
+#[test]
+fn concat_case_conversion_preserves_signature_errors() {
+    for function in ["uppercase", "lowercase"] {
+        let expr = Expression::compile(&format!(
+            r#"$map(items, function($row){{"prefix" & ${function}($row.x)}})"#
+        ))
+        .unwrap();
+        let data = r#"{"items":[{"x":3}]}"#;
+        jsntrs::fast_path_testing::reset_hits();
+        let fast = expr.evaluate(data).unwrap_err();
+        assert!(jsntrs::fast_path_testing::hits() > 0);
+
+        jsntrs::fast_path_testing::set_fast_paths_disabled(true);
+        let general = expr.evaluate(data);
+        jsntrs::fast_path_testing::set_fast_paths_disabled(false);
+        let general = general.unwrap_err();
+
+        assert_eq!(
+            (fast.code, fast.token, fast.message),
+            (general.code, general.token, general.message)
+        );
+    }
+}
+
+#[test]
 fn fast_paths_match_general_evaluator() {
     let env = new_custom_env(&[]);
     let mut mismatches: Vec<String> = Vec::new();
     let mut vacuous: Vec<String> = Vec::new();
 
     for &(expr, data) in CASES {
-        if run_case(expr, data, &env, &mut mismatches) == Some(0) {
-            vacuous.push(format!("{expr}\n    fixture: {}", fixture_tag(data)));
+        if let Some([text_hits, value_hits, _]) = run_case(expr, data, &env, &mut mismatches)
+            && (text_hits == 0 || value_hits == 0)
+        {
+            vacuous.push(format!(
+                "{expr} (text hits: {text_hits}, Value hits: {value_hits})\n    fixture: {}",
+                fixture_tag(data)
+            ));
         }
     }
 
     assert_no_mismatches(&mismatches);
     assert!(
         vacuous.is_empty(),
-        "{} CASES entr{} took no fast path — both runs were the general \
-         evaluator, so the comparison proved nothing. Either fix the fixture \
-         so the lift fires again, or move the entry to GENERAL_ONLY_CASES \
-         with a note saying which lift now declines it:\n\n{}",
+        "{} CASES entr{} had a binding-free entry point without a fast-path hit:\n\n{}",
         vacuous.len(),
         if vacuous.len() == 1 { "y" } else { "ies" },
         vacuous.join("\n\n")
@@ -1299,9 +1412,9 @@ fn general_only_cases_match_and_take_no_lift() {
 
     for &(expr, data) in GENERAL_ONLY_CASES {
         match run_case(expr, data, &env, &mut mismatches) {
-            Some(0) | None => {}
+            Some([0, 0, 0]) | None => {}
             Some(hits) => lifted.push(format!(
-                "{expr}  ({hits} lift(s))\n    fixture: {}",
+                "{expr} (hits by entry point: {hits:?})\n    fixture: {}",
                 fixture_tag(data)
             )),
         }

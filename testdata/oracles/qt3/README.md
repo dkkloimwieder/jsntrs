@@ -14,7 +14,7 @@ says, not a gate of their own — see `../README.md`.
 
 | | |
 |---|---|
-| Upstream file | <https://raw.githubusercontent.com/w3c/qt3tests/master/fn/format-number.xml> |
+| Upstream file at fetch | <https://raw.githubusercontent.com/w3c/qt3tests/201a6e466940cdfc727f4babfedcde5332b9f578/fn/format-number.xml> |
 | Repository | <https://github.com/w3c/qt3tests> |
 | Fetched | 2026-08-15 |
 | Repository HEAD at fetch | `201a6e466940cdfc727f4babfedcde5332b9f578` (2026-05-14) |
@@ -28,14 +28,17 @@ before adding anything here or citing these files anywhere. jsntrs redistributes
 this subset under the W3C 3-clause BSD test-suite licence and therefore makes
 **no claim of conformance to any W3C specification**.
 
-Regenerate with:
+Run these commands from `testdata/oracles/qt3/` to regenerate both files.
 
 ```sh
-curl -sSL -o format-number.xml \
-  https://raw.githubusercontent.com/w3c/qt3tests/master/fn/format-number.xml
-python3 extract-format-number.py format-number.xml /tmp/fn.json \
-  format-number-excluded.jsonl
-mv /tmp/fn.jsonl format-number.jsonl
+qt3_dir=$(mktemp -d)
+curl --fail --silent --show-error --location --output "$qt3_dir/format-number.xml" \
+  https://raw.githubusercontent.com/w3c/qt3tests/201a6e466940cdfc727f4babfedcde5332b9f578/fn/format-number.xml
+printf '%s  %s\n' 1875ca56ebcb01da7f0f494ce5e5e0f9cc112126efd49afa88aea13071a10287 \
+  "$qt3_dir/format-number.xml" | sha256sum --check &&
+  python3 extract-format-number.py "$qt3_dir/format-number.xml" "$qt3_dir/format-number.json" \
+    "$qt3_dir/format-number-excluded.jsonl" &&
+  mv -f "$qt3_dir/format-number.jsonl" "$qt3_dir/format-number-excluded.jsonl" .
 ```
 
 ## `format-number.jsonl` — 253 single-call cases
@@ -56,11 +59,11 @@ One JSON object per line, natural-sorted by case id. Fields:
 
 A "single call" is a query that reduces to exactly one `format-number(…)` after
 the `declare … decimal-format` prolog is lifted out, `let $x := … return $x` is
-unwrapped and the `fn:` prefix is dropped. Sixteen cases do not reduce that way
-and live in `format-number-excluded.jsonl` with an `excluded` reason and their
-untouched query and expectation, so no upstream case is silently dropped.
-`numberformat320`, cited by several conformance cases, is one of them: it is a
-`||` concatenation of three calls.
+unwrapped and the `fn:` prefix is dropped. Of the 16 excluded cases, 11
+have a different query shape, four use a computed format name, and one
+uses a computed picture. `format-number-excluded.jsonl` records the
+reason, the query with whitespace collapsed, and the expectation.
+`numberformat320` concatenates the results of three calls with `||`.
 
 ## Reading these against JSONata
 
@@ -71,16 +74,16 @@ made:
   third argument is an options object with the same property names as XSLT's
   `xsl:decimal-format`; XPath's third argument is instead the *name* of a
   statically declared format. So `decimal_format` here is what a JSONata
-  options object would carry, and `decimal_format_name` /
-  `decimal_format_undeclared` mark cases testing XQuery name resolution, which
-  JSONata has no analogue for (`FODF1280`, `XQST0097/0098/0114`, `XPST0003`
-  are static XQuery errors, not picture-string errors).
-* **`value` is XQuery source, deliberately.** `xs:decimal('…')` has unbounded
-  precision; JSONata numbers are IEEE doubles. A case whose `value` is an
-  `xs:decimal` with more than 17 significant digits cannot be reproduced —
-  that is the single-`f64` numeric model, `docs/spec.md` §1.4 and issue
-  `jsntrs-c64`, not a `$formatNumber` defect. `numberformat119` and
-  `numberformat120` (18 significant digits) are the standing examples.
+  options object can carry. The name fields record the third argument
+  and whether it has a matching declaration. An invalid format name
+  raises the dynamic error `FODF1280`. XQuery raises static errors for
+  invalid declarations, including `XQST0098` for a symbol collision.
+  [XPath and XQuery Functions and Operators §4.7.2](https://www.w3.org/TR/xpath-functions-31/#func-format-number),
+  [XQuery decimal formats](https://www.w3.org/TR/xquery-31/#id-decimal-format-decl)
+* **`value` is XQuery source.** `xs:decimal` can retain more digits than
+  a JSONata number stored as a binary double. `numberformat119` and
+  `numberformat120` use 18 significant decimal digits that this
+  representation cannot preserve. See [the jsntrs numeric model](../../../docs/spec.md#14-number-handling-single-f64-representation).
 * **Error codes differ by design.** F&O raises `FODF1310` for a malformed
   picture; JSONata splits the same condition across `D3080`–`D3093`. Compare
   the *classification* (does the picture raise at all?), not the code.

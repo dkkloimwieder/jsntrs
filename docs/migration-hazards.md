@@ -1,6 +1,8 @@
 # Rust Migration Hazards
 
-This document catalogs the non-obvious behaviors in gnata's Go implementation that are most likely to cause subtle bugs during a Rust port. Each hazard includes the Go pattern, why it's dangerous, and the recommended Rust approach.
+This document records problems from the Go-to-Rust port and explains the Go
+patterns that caused them. See [the project guide](../CLAUDE.md#architecture-as-built)
+for the current architecture.
 
 ---
 
@@ -63,17 +65,17 @@ func ToFloat64(v any) (float64, bool) {
 Numbers from JSON input arrive as `json.Number` (string-backed) via `json.Decoder.UseNumber()`. Numbers from computation are `float64`. The `normalizeNumber` function (`value.go:179-188`) bridges for equality.
 
 ### Why It's Dangerous
-- `FormatFloat` (`eval_helpers.go:72-86`) must match JavaScript's `Number.toString()` exactly
-- Decimal notation for `|n| in [5e-7, 1e21)`, scientific notation outside
+- Go's `FormatFloat` approximates JavaScript's `Number.toString()`.
+- Go uses decimal notation for magnitudes from `5e-7` up to `1e21`.
 - `FormatNumber` (`eval_helpers.go:57-67`) only converts to float64 when string contains `e/E`; plain integers/decimals returned verbatim to preserve precision beyond 2^53
 - `NaN` and `Inf` format as `"null"` (not `"NaN"` or `"Infinity"`)
 
 ### Rust Approach
-**As built, the port keeps a single `Value::Number(f64)`** -- Go's `json.Number` string preservation was NOT ported. `Value::from_json` and the simd-json visitors collapse every input number to `f64`, so precision beyond 2^53 is lost on input. `arbitrary_precision` remains enabled on `serde_json` for the interop path but does not preserve digits inside `Value`.
-
-What *is* preserved is output formatting: `ryu-js` for exact `Number.toString()`, with the two-layer split described in Hazard 11.
-
-### Test: `$string(12345678901234567)` round-trips at f64 precision -- the digit-preservation guarantee the Go engine gives does not hold here.
+jsntrs decodes numbers as `Value::Number(f64)`. Integers beyond 2^53 can
+lose digits during decoding. For example, `$string(12345678901234567)`
+renders the stored value as `"12345678901234568"`.
+`ryu-js` renders the stored number using ECMAScript's decimal rules.
+Hazard 11 explains the additional rounding that `$string` applies.
 
 ---
 
@@ -171,7 +173,11 @@ The `%` operator navigates the **environment chain**, not the data structure. Im
 - Tuple mode maintains per-element `(value, env)` pairs where each element's env has its parent bound under `%%`
 
 ### Rust Approach
-As built, environments are reference-counted rather than bump-allocated: `Environment { parent: Option<Rc<Environment>>, bindings: RefCell<HashMap<CompactString, Value>>, .. }`, with children built by `Environment::new_child(parent: Rc<Environment>)` (`src/evaluator/environment.rs`). The `%%` binding (`PARENT_BINDING`, `src/evaluator/mod.rs`) is set on child environments during path evaluation, and the lookup returns both the value and the environment that held it.
+An `Environment` holds a reference to a lexical scope. Each scope holds
+its bindings and a reference to its parent. Path evaluation uses
+`Environment::subscope` for child scopes and binds `%%` there.
+`Environment::lookup_with_env` returns the parent binding and the scope
+that defined it.
 
 ### Test: `Account.Order.Product.(%.%.`Account Name`)` must navigate up two levels to the Account object.
 
@@ -258,7 +264,9 @@ if len(lambda.Params) == 0 && lambda.CapturedFocus != nil {
 When a zero-parameter lambda is defined, it captures the current focus value (`$`). When called later, the body evaluates with the **definition-time** focus, not the call-site focus. This is a non-obvious semantic that affects closures used as callbacks in HOFs.
 
 ### Rust Approach
-The `Lambda` representation in the Rust `Value` enum must include an `Option<Value>` for captured focus. During lambda creation (evalLambda), if params is empty, store the current input as captured focus.
+`eval_lambda` stores the definition-time input in `Lambda::captured_focus`.
+`run_trampoline` uses that focus when a lambda with no parameters
+receives no arguments.
 
 ---
 
@@ -318,10 +326,13 @@ func (e *Environment) IncrEvalDepth(maxDepth int) error {
 The `callCounter` is a **shared pointer** across all child environments in an evaluation. When `$eval()` creates a nested compile-and-evaluate cycle, it shares the same call counter with the parent evaluation.
 
 ### Why It's Dangerous
-In Rust, the call counter lives in the bumpalo arena. But `$eval()` creates a NEW parser + evaluator for the nested expression. The nested evaluator must share the same depth counter. With bumpalo raw pointers, this means passing a `*mut u32` (or `&Cell<u32>`) from the parent evaluator into the nested one.
+`$eval()` parses a new expression at runtime. If it gets a new call
+counter, each nested evaluation starts at depth zero and the limit fails.
 
 ### Rust Approach
-The call counter is an `Rc<CallCounter>` holding `Cell<u32>` depth and eval-depth counters, cloned into each child environment (`src/evaluator/environment.rs`) -- no bump arena and no raw pointers. Since all evaluations in a single `eval()` call stay on one thread, `Rc`+`Cell` suffices. The `$eval` function receives the counter when creating the nested evaluator, which preserves the shared-D3121 behavior this hazard warns about.
+`Environment` stores both depth counters in a shared `Rc<CallCounter>`.
+`fn_eval` passes that counter to the nested scope. The shared count lets
+jsntrs raise D3121 when nested `$eval` calls exceed the limit.
 
 ---
 
@@ -341,7 +352,7 @@ out, _ := json.Marshal(result)  // shortest round-trip, ES6-style
 ### Why It's Dangerous
 The Go reference formats numbers differently at two layers: `$string()` and
 string coercion use `FormatFloat` ('g', 15 — an approximation of JS
-`Number.toString()` that truncates to 15 significant digits), while JSON
+`Number.toString()` that can round to 15 significant digits), while JSON
 serialization of results uses `encoding/json` (shortest round-trip, matching
 `JSON.stringify`). The two agree for almost all doubles, so a port that wires
 the `$string` formatter into JSON output passes the conformance suite and
@@ -351,10 +362,9 @@ re-parses one ULP off. Found only by byte-diffing benchmark output against
 the reference engines (gnata-1jc).
 
 ### Rust Approach
-Keep the layers separate: `format_float` ('g' 15) for `$string()`/casting per
-`docs/spec.md`, and ryu-js (`Buffer::format_finite`, exact ECMAScript
-`Number.toString()`) in `Value::to_json`/`write_json`. The regression test
-`json_number_output_round_trips` pins both behaviors.
+`$string()` and `&` apply the 15-digit cast to non-integral numbers.
+`Value::write_json` renders finite numbers through `ryu-js` without that
+cast. The test `json_number_output_round_trips` covers both paths.
 
 ---
 

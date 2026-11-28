@@ -32,7 +32,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Strings:   {}", result.stringify(false)?);
 
     // Boolean variable
-    let expr = Expression::compile(r#"$verbose ? details : summary"#)?;
+    let expr = Expression::compile(r"$verbose ? details : summary")?;
     let result = expr.evaluate_with_vars(
         r#"{"details": "Full report with all fields", "summary": "OK"}"#,
         &[("verbose".into(), Value::Bool(false))],

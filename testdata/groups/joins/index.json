@@ -118,13 +118,14 @@
         "expr": "Account.Order#$i.Product{ $string(ProductID): $i }",
         "dataset": "dataset5",
         "bindings": {},
+        "divergence": "The inherited fixture lists integer-like keys in numeric order. jsntrs preserves the first appearance of each product ID in dataset5, per CLAUDE.md INV-KEY-ORDER and https://docs.jsonata.org/sorting-grouping#grouping.",
         "result": {
-            "345664": 1,
-            "858236": 0,
             "858383": [
                 0,
                 1
-            ]
+            ],
+            "858236": 0,
+            "345664": 1
         }
     }
 ]

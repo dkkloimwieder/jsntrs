@@ -1,0 +1,11 @@
+{
+    "expr": "a{\"k\": $}.k.x",
+    "data": {
+        "a": {
+            "x": 1
+        }
+    },
+    "bindings": {},
+    "result": 1,
+    "comment": "The Reduce stage ends the current path, and the following dot starts a new path from the group object. https://docs.jsonata.org/processing#jsonata-path-processing"
+}

@@ -26,35 +26,33 @@
 //! - [`Value`] — the JSON-plus-`undefined` value type results come in.
 //!   Deliberately `!Send` (reference-counted, copy-on-write); build inputs
 //!   per thread.
-//! - [`JsonataError`] / [`JsonataResult`] — structured errors carrying
-//!   JSONata spec codes, and the `Result` alias every API returns.
+//! - [`JsonataError`] and [`JsonataResult`] provide structured error codes and
+//!   context for failed compilation and evaluation.
 //! - [`new_custom_env`] / [`CustomFunc`] — register Rust functions callable
 //!   from expressions.
 //! - [`StreamEvaluator`] — run many expressions over a stream of inputs.
-//! - [`format()`](fn@format) / [`highlight`] — pretty-print or
+//! - [`format()`](fn@format) / [`highlight()`] — pretty-print or
 //!   syntax-highlight JSONata source.
 //!
 //! # Semantics
 //!
-//! This engine preserves JSONata reference semantics: `undefined` and
-//! `null` are distinct, object key order is insertion order, number
-//! formatting matches JavaScript's `Number.toString()`, and tail calls are
-//! trampolined so deep recursion cannot overflow the stack.
+//! `undefined` and `null` are distinct, and objects preserve key insertion order.
+//! JSON output formats finite numbers with JavaScript's `Number.toString()` digits.
+//! Tail-recursive calls run in a loop. Other recursive calls have a depth limit.
 //!
 //! # Cargo features
 //!
 //! - `regex` *(default)* — full Unicode regex backend.
 //! - `regex-lite` — lighter backend for smaller WASM builds (at least one
 //!   backend must be enabled; if both are, `regex` wins).
-//! - `mimalloc-alloc` *(default)* — links mimalloc; it is set as the global
-//!   allocator only in the bundled `jsntrs-bench` binary (a library cannot
-//!   set a consumer's allocator).
+//! - `mimalloc-alloc` — selects mimalloc as the global allocator for the
+//!   native `jsntrs-bench` binary. Enable it with `bench-bin`.
+//! - `bench-bin` — builds the `jsntrs-bench` command-line benchmark.
+//! - `dhat-heap` — builds the native `jsntrs-dhat` heap profiler.
 //! - `internals` — re-exports unstable internal items for the in-repo
 //!   tests, benches, and fuzz targets. Never enable this in downstream
 //!   code; the items carry no stability guarantee.
 
-// Pedantic by default, with targeted allows
-#![warn(clippy::pedantic)]
 #![warn(missing_docs)]
 // Cast family -- too noisy for f64-based numeric engine
 #![allow(clippy::cast_possible_truncation)]
@@ -99,13 +97,21 @@ pub use highlight::highlight;
 pub use stream::{MetricsHook, StreamEvaluator, StreamStats};
 pub use value::{CompareOp, ObjectMap, Value};
 
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+mod readme {}
+
 // Internal types re-exported unconditionally to keep everything named in
 // hidden `Value` variants and hidden `Expression` accessors publicly
 // reachable. Not part of the supported API — no stability guarantees.
 #[doc(hidden)]
 pub use evaluator::{BuiltinFn, EnvAwareBuiltinFn, FunctionValue, Lambda, ParamSpec, TailCall};
 #[doc(hidden)]
-pub use parser::{AstArena, Expr, NodeId};
+pub use evaluator::{closure_scopes::RetainedFunction, functions::CapturedFunction};
+#[doc(hidden)]
+pub use parser::{AstArena, Expr, NodeId, TemplatePart};
+#[doc(hidden)]
+pub use stdlib::regex::RegexMatcher;
 #[doc(hidden)]
 pub use value::Sequence;
 

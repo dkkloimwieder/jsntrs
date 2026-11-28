@@ -1,20 +1,17 @@
 # Gnata Behavioral Specification
 
-> **What this document is, and is not.** It describes the behavior of an
-> *implementation* — the Go engine gnata — distilled to guide the Rust
-> port. It is not the JSONata specification and does not outrank one.
-> jsntrs targets JSONata as specified: the language documentation at
-> jsonata.org, XPath 3.1 F&O for the picture-string builtins, and
-> ECMAScript for number → string. Where this document (or jsonata-js,
-> which is evidence and never authority) disagrees with those, they win
-> and the divergence gets a deviation note here. See CLAUDE.md, "The
-> target is the specification, not jsonata-js".
+This reference describes the Go engine that jsntrs was ported from. It also
+records behavior that changed during or after the port. The project guide
+lists the language sources in order of authority.
+[Project guide](../CLAUDE.md#the-target-is-the-specification-not-jsonata-js)
 
-This is the behavioral reference for the gnata JSONata 2.x engine, written to guide the Rust port. Every behavior is documented with exact Go source file paths and line numbers.
+The original suite had 1,733 cases in 1,349 JSON files across 112 groups.
+For the current suite, see `EXPECTED_CASE_TOTAL` in the
+[conformance harness](../crates/jsntrs/tests/conformance.rs). It requires
+the exact case count and zero failures or skips.
 
-**Source repository:** github.com/recolabs/gnata
-**Language:** Go 1.25.6
-**Test suite:** 1,733 cases across 1,349 JSON files in `testdata/groups/` (112 groups); the Rust harness gates on >=1,700 passing (`crates/jsntrs/tests/conformance.rs`)
+The original engine uses Go 1.25.6. Its source and development history live
+in the [gnata repository](https://github.com/dkkloimwieder/gnata).
 
 ---
 
@@ -37,7 +34,7 @@ The gnata evaluator represents all JSONata values as Go `any` (empty interface).
 | Function (builtin) | `BuiltinFunction`, `EnvAwareBuiltin`, `SignedBuiltin` | See Section 1.11 |
 | Function (lambda) | `*Lambda` | See Section 1.12 |
 
-**Source:** `/home/kaalin/dev/gnata/internal/evaluator/value.go` lines 1-263, `/home/kaalin/dev/gnata/internal/evaluator/env.go` lines 166-193.
+Go source files are `internal/evaluator/value.go` and `internal/evaluator/env.go`.
 
 ## 1.2 Null vs Undefined Distinction
 
@@ -46,7 +43,7 @@ JSONata distinguishes between "null" (an explicit JSON null value) and "undefine
 - **Undefined** is represented by Go `nil`.
 - **Null** is represented by the singleton `Null` of type `jsonNullType{}` (an unexported empty struct).
 
-**Source:** `/home/kaalin/dev/gnata/internal/evaluator/value.go` lines 11-24.
+Go source is the `jsonNullType` type in `internal/evaluator/value.go`.
 
 The sentinel type implements `json.Marshaler`, producing the bytes `"null"` (the constant `parser.NullJSON`).
 
@@ -62,7 +59,7 @@ The sentinel type implements `json.Marshaler`, producing the bytes `"null"` (the
 
 `Sequence` is the core multi-value container used during evaluation. It is **never** returned as a final result -- it is always collapsed before being exposed.
 
-**Source:** `/home/kaalin/dev/gnata/internal/evaluator/value.go` lines 29-103.
+Go source is the `Sequence` type and its helpers in `internal/evaluator/value.go`.
 
 **Structure** (line 29):
 ```go
@@ -101,7 +98,12 @@ type Sequence struct {
 
 ## 1.4 Number Handling: Single f64 Representation
 
-**Rust port (shipped behavior).** Numbers are `Value::Number(f64)` only -- there is no second numeric variant (the `Number` arm of `Value`, `crates/jsntrs/src/value.rs`). JSON input is converted to f64 at parse time (`Value::from_json` in the same file, via `n.as_f64()`), so integers beyond 2^53 are **not** preserved verbatim; digits past that limit are lost on ingest. JSON output re-renders through `ryu-js`, exactly, and `&`/`$string` coercion applies the 15-significant-digit cast first and then renders through the same `ryu-js` — scalars via `format_float`, container members via `Value::string_cast` (jsntrs-nyn unified the two; before it, the scalar arm skipped the cast for every `|n| < 0.1`). The Go `json.Number` verbatim-precision path was deliberately not ported, and `FormatNumber` has no Rust counterpart.
+jsntrs stores numbers as `Value::Number(f64)`. The JSON decoders convert
+numbers to `f64` on input. An integer beyond 2^53 can lose precision.
+JSON output uses `ryu-js` to render that number exactly. For `&` and
+`$string`, `format_float` and `Value::string_cast` first round non-integral
+numbers to 15 significant digits (jsntrs-nyn). Go's `FormatNumber` can
+return a number's original text because Go stores it as `json.Number`.
 
 **Rust port: negative zero (jsntrs-p0v.5).** `format_float` prints `-0.0` as
 `"0"`, not Go's `"-0"`. JavaScript agrees at both layers (`String(-0)` and
@@ -146,7 +148,7 @@ and there is nothing left to re-parse.
 
 ### FormatFloat and FormatNumber (Go reference)
 
-Must match JavaScript's `Number.toString()` behavior.
+The Go helper approximates JavaScript's `Number.toString()` behavior.
 
 **`FormatFloat(n float64) string`** (eval_helpers.go line 72):
 1. `NaN` or `Inf` → `"null"`
@@ -311,6 +313,19 @@ Parser sets `infix = true` after value-producing NUD tokens, resets to `false` a
 - Standard JSON escapes: `\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`
 - Unicode escapes: `\uXXXX` with UTF-16 surrogate pair support (high + low surrogates decoded to single codepoint)
 - Error codes: S0101 (unterminated), S0103 (bad escape), S0104 (bad unicode)
+
+### Template strings in jsntrs
+
+A template starts and ends with matching delimiters: `«…»` or `<<…>>`.
+Braces enclose a JSONata expression. For example, `<<{name}: {price * qty}>>`
+returns `"Tea: 6"` for `{"name":"Tea","price":3,"qty":2}`.
+Each expression uses the same string conversion as the `&` operator.
+Empty braces and expressions that select nothing contribute no text.
+
+Templates can contain nested templates, object constructors, and function calls.
+Literal text accepts ordinary string escapes. A backslash also escapes a brace,
+guillemet, or angle bracket. A closing brace in literal text needs an escape.
+[JSONata template strings](https://docs.jsonata.org/other-operators)
 
 ## 2.4 Number Literal Lexing
 
@@ -752,7 +767,7 @@ When Left is a Block containing a single path expression and the predicate refer
 
 1. **Right-associative chaining** (line 11): `a ~> (f ~> g)` is processed as `(a ~> f) ~> g` via recursive decomposition.
 2. **Function call with existing args** (line 20): When right is `NodeFunction` with a Procedure, evaluates the function reference, prepends `piped` as the first argument to the existing args, and calls `callFunction`.
-3. **Regex on right** (line 49): When right evaluates to a map with a `"pattern"` key, applies regex test via `applyRegexTest`. Returns a match object or nil.
+3. A regex literal on the right is a function. The chain passes its input to the matcher. See §4.10.7.
 4. **Function validation** (line 60): Right must be a callable type (`BuiltinFunction`, `EnvAwareBuiltin`, `*Lambda`, `*SignedBuiltin`). `nil` -> **T1006**; other types -> **T2006**.
 5. **Function composition** (line 70): When `piped` is itself a function, returns a new `BuiltinFunction` that composes `piped` then `fn` (e.g., `$trim ~> $uppercase`).
 6. **Normal pipe** (line 85): Calls `fn` with `[]any{piped}` as args.
@@ -1332,34 +1347,30 @@ Translates JSONata regex flags to RE2 inline flags:
 - `g` flag: **ignored** at compilation (global matching is handled by iteration in match/replace functions)
 - `x`, `u` flags: **ignored** (not supported by RE2)
 
-### 4.10.6 `evalRegex` (line 199)
+### 4.10.6 Regex literals
 
-Parses raw regex string `"pattern/flags"`:
-- Finds last `/` separator.
-- Validates flags suffix.
-- Returns `map[string]any{"pattern": ..., "flags": ...}`.
+In jsntrs, a regex literal evaluates to a matcher function. The Go
+implementation represents literals with a map that contains the pattern
+and flags.
 
-### 4.10.7 `applyRegexTest` -- Chain Operator with Regex (line 162)
+### 4.10.7 Calling a matcher function
 
-When `~>` has a regex on the right:
-- Input must be string (non-string returns nil).
-- Compiles and finds first match.
-- Returns the **matcher-protocol** object: `{"match": text, "start": runeIdx, "end": runeIdx, "groups": [...]}`
-- Start/end are **rune-based** (Unicode code point positions), not byte positions.
-- Uncaptured groups produce `""`.
-- This is *not* the `{match, index, groups}` element `$match` publishes
-  (§5.2.12, jsntrs-eet). It is the shape a custom matcher function has to
-  return for `$match` to iterate — `matchers/case000` pins that contract.
-- **Both shapes are documented and they differ.** docs.jsonata.org/regex
-  specifies this one field by field: `match`, `groups`, "start - the starting
-  position (zero offset) of the matching substring within the original
-  string", "end - the endinging position of the matching substring within the
-  original string" [sic], and "next - when invoked, will return details of the
-  second occurrence of any matching substring (and so on)".
-  `start`/`end` therefore rest on that page, not on inheritance from Go.
-- **`next` is missing** — jsntrs builds four of the five documented fields.
-  That is a gap against the documentation, not a deviation anyone chose:
-  **jsntrs-h77**. jsonata 2.2.2 does build it.
+Call a matcher with a subject string to find the first match. For example,
+`($find := /a+/; $find("baaa"))` and `"baaa" ~> /a+/` both return the same
+first match.
+
+The result contains `match`, `start`, `end`, `groups`, and `next`. The two
+offsets count Unicode code points, starting at zero. `end` is exclusive.
+An unmatched capture group has an empty string. Call `next()` to find the
+following match. A matcher returns undefined when there are no more matches.
+
+`$contains`, `$split`, `$match`, and `$replace` also accept custom matchers.
+The matcher receives the subject string. The builtins call `next()` with
+zero arguments when they need another match. jsntrs accepts absent or
+undefined `groups` as an empty array and absent or undefined `next`
+as the end of the matches. It requires integer offsets within the subject
+and matching text at those offsets. Malformed results raise T1010.
+[JSONata generic matcher guide](https://docs.jsonata.org/regex#generic-matchers)
 
 ---
 
@@ -1422,26 +1433,23 @@ Entry point for `expr{key:val}` expressions.
    `{"items":[{"x":3},{"x":"s"},{"y":1}]}` is `[{"k":"3"},{"k":"s"},{}]`.
    Pinned by `testdata/groups/rust-group-undefined-value/`.
 
-   The tuple route (`evalTupleGroup`) is *not* aligned: `eval_path_tuple`
-   still returns undefined when the tuple stream empties, because jsonata-js
-   dereferences `item['@']` on the pushed `undefined` and throws a raw
-   `TypeError` there.
-3. For each group pair `(keyNode, valNode)`:
-   a. Evaluates key for each item. Nil keys are skipped. Non-string keys: **T1003**.
-   b. Groups items by key value (maintains insertion order via `groupOrder`).
-   c. For each group:
-      - Duplicate key across pairs: **D1009**.
-      - Group input: array of items if multiple, single item if one.
-      - Binds `$index` (first item's index in the input array) and `$key` (key string) in child env.
-      - Evaluates value expression against group input.
-      - Applies `KeepArray` to value result.
-4. Returns `*OrderedMap`.
+   Grouping an empty tuple stream returns an empty object. A following
+   path starts with that object as its input.
+3. For each input item, evaluate the keys in pair order. Skip undefined keys
+   and return `T1003` for other non-string keys. A key from two different
+   pairs raises `D1009`.
+4. After grouping, evaluate each group's value in first-seen key order. The
+   context is one item or the array of group members. Bind `$index` to the
+   first item's index and `$key` to the group key when the value uses them.
+5. Apply the keep-array flag and omit undefined values. Return the ordered
+   object. See the [JSONata grouping guide](https://docs.jsonata.org/sorting-grouping#grouping).
 
 ### 4.12.2 `evalTupleGroup` (`path.go:892`)
 
-Group-by in tuple mode:
-- Phase 1: Groups contexts by key. Key must be string (**T1003** if not).
-- Phase 2: Evaluates value expression per group. Single-item groups get single value as context; multi-item groups get array. Multi-item groups use `mergeGroupEnvs` to merge per-tuple environments.
+Tuple grouping uses the same key order and duplicate detection. Each group
+uses its member's environment for a single item. For multiple items,
+`merge_group_envs` combines the bindings from all members before evaluating
+the value expression.
 
 ### 4.12.3 `mergeGroupEnvs` (`path.go:955`)
 
@@ -1460,7 +1468,7 @@ Merges multiple environments for a group:
 Returns a `BuiltinFunction` closure. When called, applies the transform to the first argument (or focus).
 
 **Rust port deviation (jsntrs-2bc, jsntrs-rxo).** The Go closure takes what
-it is given; jsntrs's `transform_document` (`evaluator/mod.rs`) validates the
+it is given; jsntrs's `transform_document` (`evaluator/transform.rs`) validates the
 call against the `<(oa):o>` signature jsonata-js gives the transformer,
 because the documentation describes the same shape:
 
@@ -1507,6 +1515,18 @@ Two consequences worth knowing:
   answer with that caveat written into the case.
 
 ### 4.13.2 `applyTransform` (line 54)
+
+In jsntrs, a location must select its target objects from the transform's copy.
+A function or an object selected from the original input raises D1014.
+An object constructed by the location also raises D1014, even if its contents
+match an object in the copy. A location that selects nothing leaves the copy
+unchanged. [JSONata transform operator](https://docs.jsonata.org/other-operators)
+
+The jsntrs copy accepts up to 1,000 nested containers and 10,000,000 values,
+including the root. Each occurrence of a shared value counts separately.
+Exceeding the depth limit raises U1001. Exceeding the size limit raises D3001.
+
+The steps below describe the Go implementation.
 
 1. **Nil input** (line 56): Returns `(nil, nil)`.
 2. **Deep clone** (line 58): `deepClone` recursively copies `*OrderedMap`, `map[string]any`, and `[]any`. Scalars are returned by value.
@@ -1569,7 +1589,10 @@ Walks specs and args in parallel:
 
 # Section 5: Standard Library Specification
 
-**Missing-argument errors (Rust port).** The Rust port raises **T0410** for a call with too few arguments, uniformly. `$not`, `$eval`, `$match`, `$formatNumber`, `$formatInteger` and `$parseInteger` used to raise **D3006** instead; that code appears in no error catalog and in no JSONata documentation, so it was a jsntrs invention that gave users an error they could not look up (jsntrs-89k, decided 2026-08-15). Nothing pinned it -- no conformance case exercised it -- so the six sites now agree with the other twenty. `$boolean()` with no arguments does not error at all: it falls back to the focus, arity deliberately unenforced so HOF callbacks such as `$filter($boolean)`, which pass `value, index, array`, keep working.
+`$not`, `$eval`, `$match`, `$formatNumber`, `$formatInteger`, and
+`$parseInteger` report T0410 for a missing required argument. They
+previously reported D3006 (jsntrs-89k). Some builtins accept an omitted
+argument. For example, `$boolean()` takes the focus.
 
 ## 5.1 Registration (`functions/register.go`)
 
@@ -1630,20 +1653,17 @@ jsntrs-p0v.18 for the audit.
 
 ### 5.2.1 `$string` (`string_funcs.go:17`)
 
-- **Signature**: No formal signature (manually validated).
-- **Parameters**: `(value [, prettify])` -- 0 to 2 args.
-- **0 args**: Uses `focus`; functions return undefined.
-- **1 arg**: Converts to string.
-- **2 args**: Second arg must be boolean (`prettify`). Functions as second arg: **D3011**. Other types: **T0410**.
-- **Coercion** (`valueToString`, line 49):
-  - `Null` -> `"null"`
-  - `string` -> identity
-  - `json.Number` -> `FormatNumber`
-  - `float64`: `Inf`/`NaN` -> **D3001** ("Number out of range"). Otherwise `FormatFloat`.
-  - `bool` -> `"true"` / `"false"`
-  - Functions -> `""` (empty string)
-  - Objects/arrays -> JSON marshal (no HTML escaping). `prettify=true` adds 2-space indentation. Functions within objects/arrays are sanitized to `""`.
-- **Error codes**: D3001, D3011, T0410.
+jsntrs registers `$string(value [, prettify])` as a signed builtin. If
+the caller omits the value, it uses the focus. If a supplied argument
+is undefined, the call returns undefined. The optional `prettify`
+argument accepts a boolean. Other types for `prettify` and excess
+arguments raise T0410.
+
+The function leaves strings as they are and renders functions as empty
+strings. It renders null and booleans as JSON text. Before rendering a
+number, it applies the cast described below. Arrays and objects use the
+same cast for their contents. `prettify=true` adds two-space indentation.
+A non-finite number raises D3001 directly or D1001 inside an array or object.
 
 ### 5.2.2 `$length` (`string_funcs.go:126`)
 
@@ -1708,17 +1728,21 @@ jsntrs-p0v.18 for the audit.
 - **nil first arg**: undefined propagation.
 - **Array auto-mapping**: Go maps `$contains` over the elements of an array first argument and returns true if any match. **Not ported**: `stdlib::string_funcs::fn_contains` requires a string and raises **T0410** for an array (**T0411** when the array came from the focus). The documentation's `$contains` entry describes only `str`/`pattern` and says nothing about arrays, and jsonata 2.2.2's `<s-(sf):b>` signature rejects one the same way (`$contains(["ab","cd"], "a")` → T0410, verified 2026-08-15) — so the Go mapping is an implementation extension, not a language rule. The fast path agrees: `FuncFastKind::Contains` handles `Value::String` and falls through to the general path for everything else.
 - **String pattern**: `strings.Contains`.
-- **Regex pattern** (map with `pattern` key): Compiles regex, tests via `MatchString`.
-- **Error codes**: T0410 (bad arity/types), **T0411** when a non-string *focus* stands in for the first argument (5.1.4), D3010 (invalid regex argument).
+- A regex or custom matcher pattern returns true when it finds a match.
+- Invalid arguments raise T0410. A non-string focus raises T0411 when it
+  supplies the first argument. Invalid regex and custom matcher results
+  raise D3010 and T1010 respectively.
 
 ### 5.2.10 `$split` (`string_funcs.go:418`)
 
 - **Parameters**: `(string, separator [, limit])` -- 2 or 3 args.
 - **nil first arg**: undefined propagation.
-- **limit**: non-negative integer. Negative -> **D3020**.
-- **String separator**: `strings.SplitN` (respects limit).
-- **Regex separator**: Custom `splitRegex` function.
-- **Function as separator**: **T1010**.
+- The optional limit is a non-negative number. jsntrs truncates a
+  fractional limit and raises D3020 for a negative limit.
+- A string separator splits on literal text. An empty separator splits
+  into Unicode code points. The limit caps the number of returned parts.
+- A regex or custom matcher can locate the separators. A function that
+  returns a malformed match can raise `T1010`.
 - **Returns**: `[]any` of strings.
 
 ### 5.2.11 `$join` (`string_funcs.go:484`)
@@ -1737,12 +1761,19 @@ jsntrs-p0v.18 for the audit.
 - **<2 args**: **T0410** (Go reference: D3006).
 - **nil first arg**: undefined propagation.
 - **Non-string first arg**: **T0410**.
-- **Pattern**: regex map or function (custom matcher).
-- **limit**: numeric, limits result count.
+- The pattern can be a regex or a custom matcher function.
+- jsntrs also accepts a literal string or an object with a `pattern` string
+  and optional `flags` as compatibility forms.
+- The optional numeric limit caps the result count. Zero yields undefined.
+  A negative limit leaves the count unlimited in jsntrs.
 - **Match object**: `{"match": text, "index": charIndex, "groups": [strings]}`.
-- **Custom matcher**: Called with `(string, 0)`. Returns map with `match`, `start`, `groups`, `next` (function). Iterates by calling `next` until nil; the matcher's `start` is republished as the result element's `index`.
-- **Returns**: `*Sequence` of match objects, or nil.
-- **Error codes**: T0410, D3137.
+- A custom matcher receives the subject string. The builtin calls `next()`
+  until the matcher returns undefined or the builtin reaches the limit.
+  Each result uses the matcher's `start` as `index`.
+- The match sequence collapses to undefined, one object, or an array.
+  The `[]` suffix preserves the array for one match.
+- Error codes include T0410 for invalid arguments, T1010 for invalid custom
+  matcher results, and D3137 for invalid patterns.
 
 #### Deviation from the Go reference: the match object is `{match, index, groups}` (jsntrs-eet)
 
@@ -1786,20 +1817,21 @@ match"), while docs.jsonata.org/regex gives the matcher object ("start - the
 starting position (zero offset) of the matching substring within the original
 string", "end - the endinging position …" [sic], "next - when invoked, will
 return details of the second occurrence of any matching substring (and so
-on)"). jsonata 2.2.2 draws the same line. jsntrs does **not** build `next`
-(**jsntrs-h77**). `matchers/case000` pins the custom-matcher half.
+on)"). `matchers/case000` exercises a custom matcher's continuation.
 
 ### 5.2.13 `$replace` (`string_match_replace.go:131`) -- EnvAwareBuiltin
 
 - **Parameters**: `(string, pattern, replacement [, limit])`.
 - **nil first arg**: undefined propagation.
-- **pattern**: string or regex map. Empty string pattern: **D3010**.
+- The pattern can be a string, regex, or custom matcher. An empty string
+  pattern with a string replacement raises D3010. A zero-length match
+  with a function replacement raises D1004.
 - **replacement**: string (with `$N` back-references) or function.
   - Back-references: `$0` = full match, `$1`-`$N` = groups. `$$` = literal `$`. Invalid group numbers use greedy-left prefix matching.
   - Function replacement: Called with the §5.2.12 match object `{match, index, groups}`, must return string (**D3012** if not). **Deviation from jsonata-js (jsntrs-eet).** docs.jsonata.org String Functions, `$replace`: "If the `replacement` parameter is a function, then it is invoked for each match occurrence of the `pattern` regex. The replacement function must take a single parameter which will be **the object structure of a regex match as described in the `$match` function**; and must return a string." jsonata 2.2.2 does not honour that: it passes its internal matcher object `{match, start, end, groups, next}` straight through, so `$m.index` is undefined inside a reference callback and `$replace("héllo", /l/, function($m){ $string($m.index) })` fails **D3012** there. jsntrs passes the documented object; both `$match` and this callback are built by one function so they cannot drift apart. Pinned by `rust-match-object-shape`.
 - **limit**: non-negative number, `undefined`, or absent. Negative: **D3011**. Any other type (null, string, boolean, array, object, function): **T0410**, ahead of the D3011 range check — the reference signature is `<s-(sf)(sf)n?:s>`, so this is signature validation (jsntrs-p0v.4).
 - **Zero-length regex match**: **D1004**.
-- **Error codes**: T0410, D3010, D3011, D3012, D1004, D3137.
+- **Error codes**: T0410, T1010, D3010, D3011, D3012, D1004, D3137.
 
 ### 5.2.14 `$eval` (`string_encoding.go:16`) -- EnvAwareBuiltin
 
@@ -1809,8 +1841,9 @@ on)"). jsonata 2.2.2 draws the same line. jsntrs does **not** build `next`
 - **Non-string**: **T0410**.
 - **Max eval depth**: 5 (nested `$eval` calls).
 - **Parse error**: **D3120**.
-- **Runtime T1005/T1006 errors**: Wrapped as **D3121**.
-- Evaluates in child environment.
+- Runtime errors from the nested expression are wrapped as D3121.
+- Evaluation runs in a child scope with the caller's call counter and
+  cancellation flag. Escaping functions retain the arena for their body.
 
 ### 5.2.15 `$base64encode` (`string_encoding.go:63`)
 
@@ -2426,6 +2459,11 @@ on)"). jsonata 2.2.2 draws the same line. jsntrs does **not** build `next`
 
 ## 5.8 DateTime Functions
 
+Each evaluation captures its start time. Both `$now()` and `$millis()` use
+that instant, including inside a lambda or a nested `$eval()`. A new
+evaluation of the same compiled expression captures a new start time.
+[JSONata date/time processing](https://docs.jsonata.org/date-time)
+
 ### 5.8.1 `$now` (`datetime_funcs.go:10`)
 
 - **Parameters**: `([picture [, timezone]])`.
@@ -2578,13 +2616,17 @@ on)"). jsonata 2.2.2 draws the same line. jsntrs does **not** build `next`
 
 # Section 6: Fast-Path System
 
-> **Go reference implementation.** The struct layouts, the GJSON tiering in 6.3-6.4 and the API table in 6.6 describe the Go engine. The Rust port keeps the same three-way classification (pure path / comparison / function, `fast_path::analyze`) but not the machinery below.
->
-> **Rust port (shipped behavior).** There is no GJSON tier -- the crate has no GJSON-equivalent dependency. Fast paths run either over a raw JSON byte tape (`fast_path::eval_tape_path`) or over an already-built `Value` (`fast_path::eval_fast`, and `fast_path::eval_fast_with_bindings` for the entry points that accept bindings); every `Expression::evaluate*` method dispatches one of the three first and falls back to full evaluation when it returns `None`.
->
-> Public API, all on `Expression` (`crates/jsntrs/src/expression.rs`): `compile`, `evaluate`, `evaluate_value`, `evaluate_bytes`, `evaluate_with_vars`, `evaluate_with_custom_funcs`, `evaluate_with_cancel`, `evaluate_with_env`, `is_fast_path`, `fast_path_info`, `source`. `arena` and `root` also exist but are `#[doc(hidden)]` and carry no stability guarantee. `new_custom_env` is a free function in the same module. Helpers live on `Value` (`from_json_str`, `is_null`, `deep_equal`, `stringify`).
->
-> Go names and their Rust counterparts: `EvalBytes` → `Expression::evaluate_bytes`, `IsNull` → `Value::is_null`, `DeepEqual` → `Value::deep_equal` (plus the free `jsntrs::deep_equal`), `IsFuncFastPath`/`IsComparisonFastPath` → `Expression::fast_path_info` returning a `FastPath` variant. `NormalizeValue` and `DecodeJSON` have no counterpart: JSON decoding is `Value::from_json_str`/`from_json_bytes`, and there is no separate normalization step.
+Sections 6.1–6.6 describe the Go engine, including its GJSON tier.
+In Rust, `fast_path::analyze` classifies simple paths, comparisons, and
+function calls. `Expression::evaluate` and `evaluate_bytes` try simple
+paths over simd-json's tape before they parse a `Value`. When there is
+a `Value`, the engine tries the fast paths available for that call.
+If the caller supplies bindings, it uses the full evaluator for calls
+where a binding can shadow a builtin.
+
+`Expression::is_fast_path` and `fast_path_info` describe the compiled
+expression. A particular input can still require the full evaluator.
+See [the Rust expression API source](../crates/jsntrs/src/expression.rs).
 
 ## 6.1 Expression Struct
 
@@ -2684,11 +2726,22 @@ same except where noted in the row.
 
 # Section 7: StreamEvaluator & Concurrency
 
-> **Go reference implementation only.** Everything in 7.1-7.9 below (COW expression list, `sync.Mutex`, schema-keyed `GroupPlan`/`BoundedCache`, four-method `MetricsHook`, concurrent `EvalMany`) describes the Go engine and was **not** ported.
->
-> **Rust port (shipped behavior).** The Rust `StreamEvaluator` (`crates/jsntrs/src/stream.rs`) is single-threaded by design: "each JSON stream gets its own evaluator on its own thread. No locking, no atomic operations" (that module's `//!` header). The struct is just `exprs: Vec<Option<Expression>>`, an optional `metrics` hook and `custom_funcs` -- no COW snapshot pointer, no mutex, no `BoundedCache`, no `GroupPlan`, no schema-keyed caching. `MetricsHook` has a single method, `on_eval`, and `StreamStats` exposes only an expression-slot count -- no hits/misses/evictions, and nothing cache-shaped for them to count.
->
-> Concurrency is achieved by giving each thread its own evaluator: `Value` is deliberately `!Send` (see the `Value` type's own doc comment in `crates/jsntrs/src/value.rs`), so concurrent evaluation inside one evaluator is impossible, while a compiled `Expression` is `Send + Sync` and cheap to clone -- compile once, share the `Expression`, build input `Value`s per thread.
+The Rust `StreamEvaluator` keeps a vector of expression slots. A thread can
+reuse its own evaluator and input `Value`s. Threads can share compiled
+`Expression`s. Full evaluation polls an atomic flag when the caller
+supplies one to a cancellation method.
+
+`add` appends a slot. `remove` clears a slot and `replace` can fill it again.
+`StreamStats` counts every slot, including removed ones. Batch evaluation
+returns `None` for removed slots, out-of-range indices, and undefined
+results. It stops at the first evaluation error.
+
+`MetricsHook::on_eval` reports the duration and error for each evaluated
+slot. Its fast-path flag reports whether a top-level fast path produced
+the result. See [the Rust stream API source](../crates/jsntrs/src/stream.rs).
+
+Sections 7.1–7.9 describe the historical Go implementation, including
+its schema cache, concurrency, and metrics API.
 
 ## 7.1 StreamEvaluator Struct
 

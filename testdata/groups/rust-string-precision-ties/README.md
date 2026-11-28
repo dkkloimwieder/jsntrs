@@ -24,8 +24,8 @@ reasons settled under `jsntrs-jnv` (decided 2026-08-15, written up in
 
 So the documentation is silent on the **count** but not on the **kind**: the
 only affirmative evidence of intent it offers is evidence *for* rounding.
-jsntrs uses 15 because that is the live reference count (jsonata-js moved 13 →
-15 in 1.5.4 and never updated the docs). **The count is a recorded deviation,
+jsntrs uses 15 because jsonata-js 2.2.2 uses that count (jsonata-js moved
+from 13 to 15 in 1.5.4). **The count is a recorded deviation,
 not a derived answer** — `docs/spec.md` §4.2.6 states it, and states the price:
 `$string` is not round-trip lossless, `$number($string(0.4308013916015625))`
 does not recover its argument.
@@ -46,8 +46,8 @@ ECMAScript `Number.prototype.toPrecision`,
 ## The boundary
 
 Cases 017 and 018 apply no `$string` at all and pin the raw values exactly. The
-cast belongs to `$string`/`&` and to nothing else: `write_json` stays the exact
-round-tripping layer, which is what CLAUDE.md invariant 5 is about. Together
+cast applies to `$string` and `&`. `write_json` preserves the stored
+number on a round trip, as required by `INV-NUM-TOSTRING`. Together
 with cases 000–016 they stop the rounding migrating into the wrong layer in
 either direction.
 

@@ -1,5 +1,8 @@
-# unwrap/expect/panic are idiomatic failure reporting inside tests; the
-# crate-level warns (lib.rs) still apply to production code.
+# Allow assertion failures in tests. The library enables stricter checks
+# for unwrap, expect, and panic in production code.
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-panic-in-tests = true
+
+# JSONata names the language in prose. Keep Clippy's default list as well.
+doc-valid-idents = ["JSONata", ".."]

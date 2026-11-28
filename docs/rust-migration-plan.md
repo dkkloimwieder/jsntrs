@@ -229,7 +229,9 @@ Rust's `regex` crate uses finite automata (like RE2), guaranteeing linear-time m
 
 The regex compilation cache (`sync.Map` in Go) becomes `DashMap<String, Arc<Regex>>`. Must clone the `Arc` before execution to drop the shard lock.
 
-**As built:** there *is* a regex cache, but not a `DashMap` one (jsntrs-a46.3). `Value` is `!Send`, so `stdlib::regex` keeps a **thread-local** `HashMap` keyed by `"<flags>\0<pattern>"`, bounded at `REGEX_CACHE_CAP` (256) entries and cleared wholesale when full. `compile_regex` is a lookup with compile-on-miss; `dashmap` is not a dependency and no lock is taken.
+**As built:** `stdlib::regex` keeps two caches per thread for compiled
+patterns and callable literals. Both use the flag and pattern text as
+the key. Each clears when it reaches `REGEX_CACHE_CAP` (256 entries).
 
 **As built:** two interchangeable backends sit behind Cargo features -- `regex` (default, full Unicode) and `regex-lite` (~700 KB smaller WASM: 1.3 MB → 579 KB). At least one must be enabled; if both are, `regex` wins. `scripts/build-wasm.sh` selects `regex-lite` for the shipped WASM build.
 
@@ -411,7 +413,8 @@ Port `suite_test.go` to Rust. The harness loads JSON test cases from `testdata/g
 }
 ```
 
-**As built:** `unordered` is honoured by `tests/conformance.rs`: flagged cases compare arrays as multisets at every depth (the reference harness's deep-equal-in-any-order). The nine fixtures carrying the flag also pass order-sensitively today, so the flag is robustness, not a pass/fail difference.
+**As built:** When a case sets `unordered`, the harness ignores array
+and object key order at every depth. Duplicate array elements still count.
 
 ### 5.2 Progress Tracking
 

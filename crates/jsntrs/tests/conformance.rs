@@ -2,7 +2,8 @@
 //!
 //! Each test case is a JSON file (or an array of them) with:
 //! - `expr` / `expr-file`: JSONata expression, inline or in a sibling file
-//! - `dataset` or `data`: input data (dataset name or inline JSON)
+//! - `dataset` or `data`: input data (dataset name or inline JSON, where
+//!   `dataset: null` leaves the dataset unset)
 //! - `result`: expected result (if successful)
 //! - `undefinedResult`: true if result should be undefined
 //! - `code`, or `error: { code, token }`: expected error
@@ -15,11 +16,8 @@
 //! - `depth`: the reference harness's timebox depth (counted and reported,
 //!   see [`DEPTH_FIELD_NOTE`])
 //!
-//! Every field above is honoured. A field the harness cannot enforce is
-//! counted and reported per run rather than dropped in silence, and the
-//! harness's own machinery is covered by the tests at the bottom of this
-//! file: a check that silently stops checking is the failure mode this
-//! suite exists to prevent.
+//! Each case declares one expression and one expected outcome. Fields
+//! outside the fixture schema can carry metadata.
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -29,9 +27,13 @@ use std::time::{Duration, Instant};
 
 use jsntrs::Environment;
 use jsntrs::JsonataError;
+use jsntrs::JsonataResult;
 use jsntrs::Value;
 use jsntrs::eval;
 use jsntrs::{Parser, process_ast};
+use serde::{Deserialize, Deserializer};
+use serde_json::Value as JsonValue;
+use serde_json::value::RawValue;
 
 /// Multiplier applied to a fixture's `timelimit` before enforcing it.
 ///
@@ -49,7 +51,7 @@ const WATCHDOG_TICK: Duration = Duration::from_millis(5);
 ///
 /// The reference harness's `timeboxExpression(expr, timelimit, depth)`
 /// installs `__evaluate_entry`/`__evaluate_exit` hooks and throws `U1001`
-/// once *evaluate() nesting* passes `depth`; jsonata-js itself has no
+/// once *`evaluate()` nesting* passes `depth`; jsonata-js itself has no
 /// recursion cap (unboxed, `$factorial(100)` just returns 9.33e157). jsntrs
 /// caps lambda-call depth natively at `DEFAULT_MAX_CALL_DEPTH` (100 frames),
 /// and that native cap is what makes the fixtures' `U1001` expectations come
@@ -71,6 +73,8 @@ const DEPTH_FIELD_NOTE: &str = "not enforced: the reference's `depth` counts eva
 struct Watchdog {
     done: Arc<AtomicBool>,
     limit_ms: u64,
+    started: Instant,
+    budget: Duration,
 }
 
 impl Drop for Watchdog {
@@ -89,20 +93,27 @@ fn start_watchdog(limit_ms: u64) -> (Arc<AtomicBool>, Watchdog) {
     let cancel = Arc::new(AtomicBool::new(false));
     let done = Arc::new(AtomicBool::new(false));
     let (thread_cancel, thread_done) = (Arc::clone(&cancel), Arc::clone(&done));
-    let budget = Duration::from_millis(limit_ms.saturating_mul(u64::from(TIMELIMIT_SLACK)));
+    let budget = Duration::from_millis(limit_ms).saturating_mul(TIMELIMIT_SLACK);
+    let started = Instant::now();
     std::thread::spawn(move || {
-        let deadline = Instant::now() + budget;
-        while Instant::now() < deadline {
-            if thread_done.load(Ordering::Relaxed) {
+        while !thread_done.load(Ordering::Relaxed) {
+            let remaining = budget.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                thread_cancel.store(true, Ordering::Relaxed);
                 return;
             }
-            std::thread::sleep(WATCHDOG_TICK);
-        }
-        if !thread_done.load(Ordering::Relaxed) {
-            thread_cancel.store(true, Ordering::Relaxed);
+            std::thread::sleep(remaining.min(WATCHDOG_TICK));
         }
     });
-    (cancel, Watchdog { done, limit_ms })
+    (
+        cancel,
+        Watchdog {
+            done,
+            limit_ms,
+            started,
+            budget,
+        },
+    )
 }
 
 fn testdata_dir() -> PathBuf {
@@ -111,10 +122,12 @@ fn testdata_dir() -> PathBuf {
     manifest.join("../../testdata")
 }
 
-fn load_dataset(name: &str) -> Value {
+fn load_dataset(name: &str) -> Result<Value, String> {
     let path = testdata_dir().join("datasets").join(format!("{name}.json"));
-    let data = std::fs::read_to_string(&path).unwrap_or_else(|_| panic!("missing dataset: {name}"));
-    Value::from_json_str(&data).unwrap_or_else(|e| panic!("bad dataset {name}: {e}"))
+    let data = std::fs::read_to_string(&path)
+        .map_err(|error| format!("cannot read dataset {}: {error}", path.display()))?;
+    Value::from_json_str(&data)
+        .map_err(|error| format!("invalid dataset {}: {error}", path.display()))
 }
 
 #[derive(Debug)]
@@ -139,54 +152,86 @@ struct TestCase {
 enum Expected {
     Result(Value),
     Undefined,
-    /// Expected error: spec code plus, when the fixture pins one, the token
-    /// the error must be attached to.
+    /// Expected error code and an optional token for the run summary.
     Error {
         code: String,
         token: Option<String>,
     },
 }
 
-/// Load one or more test cases from a file.
-/// Handles both single-object and array-of-objects formats,
-/// and `expr-file` references to external .jsonata files.
-fn load_test_cases(path: &Path) -> Vec<TestCase> {
-    let content = match std::fs::read_to_string(path) {
-        Ok(c) => c,
-        Err(_) => return vec![],
-    };
-    let json: serde_json::Value = match serde_json::from_str(&content) {
-        Ok(v) => v,
-        Err(_) => {
-            // serde_json rejects lone UTF-16 surrogates (\uD800): they have
-            // no UTF-8 encoding. Re-escape them and retry, so the case is
-            // loaded in full — dataset, bindings, expectations and all —
-            // through the ordinary path.
-            match serde_json::from_str(&escape_lone_surrogates(&content)) {
-                Ok(v) => v,
-                Err(_) => return vec![],
-            }
-        }
-    };
+#[derive(Deserialize)]
+struct Fixture<'a> {
+    #[serde(borrow, default, deserialize_with = "present")]
+    expr: Option<&'a RawValue>,
+    #[serde(rename = "expr-file", default, deserialize_with = "present")]
+    expr_file: Option<String>,
+    dataset: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    data: Option<JsonValue>,
+    #[serde(default, deserialize_with = "present")]
+    result: Option<JsonValue>,
+    #[serde(rename = "undefinedResult", default)]
+    undefined_result: bool,
+    #[serde(default, deserialize_with = "present")]
+    code: Option<String>,
+    #[serde(borrow, default, deserialize_with = "present")]
+    error: Option<&'a RawValue>,
+    #[serde(default, deserialize_with = "present")]
+    token: Option<String>,
+    #[serde(default)]
+    bindings: serde_json::Map<String, JsonValue>,
+    #[serde(default)]
+    unordered: bool,
+    #[serde(default, deserialize_with = "present")]
+    timelimit: Option<u64>,
+    #[serde(default, deserialize_with = "present")]
+    depth: Option<u64>,
+}
 
-    let objects: Vec<&serde_json::Map<String, serde_json::Value>> = match &json {
-        serde_json::Value::Object(obj) => vec![obj],
-        serde_json::Value::Array(arr) => arr.iter().filter_map(|v| v.as_object()).collect(),
-        _ => return vec![],
-    };
+#[derive(Deserialize)]
+struct FixtureError {
+    code: String,
+    #[serde(default, deserialize_with = "present")]
+    token: Option<String>,
+}
 
-    let dir = path.parent().unwrap_or(Path::new("."));
+/// Use `None` only when a field is absent, and let its value type handle null.
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
 
-    objects
-        .iter()
-        .filter_map(|obj| parse_test_object(obj, dir, path))
+fn load_test_cases(path: &Path) -> Result<Vec<TestCase>, String> {
+    let content = std::fs::read_to_string(path).map_err(|error| format!("cannot read: {error}"))?;
+    parse_test_cases(&content, path.parent().unwrap_or(Path::new(".")))
+}
+
+fn parse_test_cases(content: &str, dir: &Path) -> Result<Vec<TestCase>, String> {
+    if !content.trim_start().starts_with('[') {
+        return parse_test_object(content, dir).map(|case| vec![case]);
+    }
+
+    let cases: Vec<&RawValue> =
+        serde_json::from_str(content).map_err(|error| format!("invalid fixture array: {error}"))?;
+    if cases.is_empty() {
+        return Err("fixture array must contain at least one case".to_string());
+    }
+
+    cases
+        .into_iter()
+        .enumerate()
+        .map(|(index, case)| {
+            parse_test_object(case.get(), dir)
+                .map_err(|error| format!("case {}: {error}", index + 1))
+        })
         .collect()
 }
 
-/// Double the backslash of every *lone* surrogate escape in a fixture.
+/// Double the backslash of every lone surrogate escape in an expression.
 ///
 /// `\uD800` with no low-surrogate partner denotes a code point UTF-8 cannot
-/// encode, so serde_json refuses the whole file. Doubling the backslash
+/// encode, so `serde_json` refuses to decode the expression. Doubling the backslash
 /// turns the escape into the six literal characters `\uD800`, which is
 /// exactly what the JSONata lexer needs to see: it is the lexer that rejects
 /// a lone surrogate escape (D3140), where the reference — whose strings are
@@ -257,75 +302,70 @@ fn escape_lone_surrogates(content: &str) -> String {
     out
 }
 
-fn parse_test_object(
-    obj: &serde_json::Map<String, serde_json::Value>,
-    dir: &Path,
-    _file_path: &Path,
-) -> Option<TestCase> {
-    // Expression: either inline "expr" or external "expr-file".
-    let expr = if let Some(e) = obj.get("expr").and_then(|v| v.as_str()) {
-        e.to_string()
-    } else {
-        let f = obj.get("expr-file").and_then(|v| v.as_str())?;
-        std::fs::read_to_string(dir.join(f)).ok()?
-    };
-
-    // Load input data.
-    let input = if let Some(dataset) = obj.get("dataset").and_then(|v| v.as_str()) {
-        load_dataset(dataset)
-    } else if let Some(data) = obj.get("data") {
-        Value::from_json(data.clone())
-    } else {
-        Value::Undefined
-    };
-
-    // Determine expected outcome. A `token` sits either next to a top-level
-    // `code` or inside the nested `error` object; both pin the token the
-    // error must carry.
-    let expected = if let Some(code) = obj.get("code").and_then(|v| v.as_str()) {
-        Expected::Error {
-            code: code.to_string(),
-            token: obj
-                .get("token")
-                .and_then(|v| v.as_str())
-                .map(str::to_string),
-        }
-    } else if let Some(err_obj) = obj.get("error").and_then(|v| v.as_object()) {
-        Expected::Error {
-            code: err_obj
-                .get("code")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            token: err_obj
-                .get("token")
-                .and_then(|v| v.as_str())
-                .map(str::to_string),
-        }
-    } else if obj.get("undefinedResult").and_then(|v| v.as_bool()) == Some(true) {
-        Expected::Undefined
-    } else if let Some(result) = obj.get("result") {
-        Expected::Result(Value::from_json(result.clone()))
-    } else {
-        Expected::Undefined
-    };
-
-    // Load bindings.
-    let mut bindings = Vec::new();
-    if let Some(b) = obj.get("bindings").and_then(|v| v.as_object()) {
-        for (k, v) in b {
-            bindings.push((k.clone(), Value::from_json(v.clone())));
-        }
+fn parse_test_object(content: &str, dir: &Path) -> Result<TestCase, String> {
+    if !content.trim_start().starts_with('{') {
+        return Err("fixture case must be a JSON object".to_string());
     }
+    let fixture: Fixture<'_> =
+        serde_json::from_str(content).map_err(|error| format!("invalid fixture case: {error}"))?;
+    let expr = match (fixture.expr, fixture.expr_file) {
+        (Some(expr), None) => serde_json::from_str(expr.get())
+            .or_else(|_| serde_json::from_str(&escape_lone_surrogates(expr.get())))
+            .map_err(|error| format!("invalid expr: {error}"))?,
+        (None, Some(file)) => {
+            let path = dir.join(file);
+            std::fs::read_to_string(&path)
+                .map_err(|error| format!("cannot read expr-file {}: {error}", path.display()))?
+        }
+        _ => return Err("declare exactly one of expr and expr-file".to_string()),
+    };
 
-    Some(TestCase {
+    let input = match (fixture.dataset, fixture.data) {
+        (Some(dataset), None) => load_dataset(&dataset)?,
+        (None, Some(data)) => Value::from_json(data),
+        (None, None) => Value::Undefined,
+        (Some(_), Some(_)) => return Err("declare at most one of dataset and data".to_string()),
+    };
+
+    let error = match (fixture.code, fixture.error, fixture.token) {
+        (None, None, None) => None,
+        (Some(code), None, token) => Some(FixtureError { code, token }),
+        (None, Some(value), None) if value.get().starts_with('{') => Some(
+            serde_json::from_str(value.get()).map_err(|error| format!("invalid error: {error}"))?,
+        ),
+        (None, Some(_), None) => return Err("error must be a JSON object".to_string()),
+        (None, _, Some(_)) => return Err("top-level token requires a top-level code".to_string()),
+        (Some(_), Some(_), _) => return Err("declare at most one of code and error".to_string()),
+    };
+    let expected = match (error, fixture.result, fixture.undefined_result) {
+        (Some(FixtureError { code, token }), None, false) => {
+            if code.is_empty() {
+                return Err("error code must not be empty".to_string());
+            }
+            Expected::Error { code, token }
+        }
+        (None, Some(result), false) => Expected::Result(Value::from_json(result)),
+        (None, None, true) => Expected::Undefined,
+        _ => {
+            return Err(
+                "declare exactly one expectation: code, error, result, or undefinedResult: true"
+                    .to_string(),
+            );
+        }
+    };
+
+    Ok(TestCase {
         expr,
         input,
         expected,
-        bindings,
-        unordered: obj.get("unordered").and_then(|v| v.as_bool()) == Some(true),
-        timelimit: obj.get("timelimit").and_then(serde_json::Value::as_u64),
-        depth: obj.get("depth").and_then(serde_json::Value::as_u64),
+        bindings: fixture
+            .bindings
+            .into_iter()
+            .map(|(name, value)| (name, Value::from_json(value)))
+            .collect(),
+        unordered: fixture.unordered,
+        timelimit: fixture.timelimit,
+        depth: fixture.depth,
     })
 }
 
@@ -347,9 +387,7 @@ enum Outcome {
 
 /// Check an error against the fixture's expectation.
 ///
-/// The fixture's `token` (top-level next to `code`, or inside the nested
-/// `error` object) pins which source token the error is attached to;
-/// `JsonataError` carries one, so assert it whenever the fixture states one.
+/// Match the error code and record token differences for the summary.
 fn check_error(expected: &Expected, err: &JsonataError, stage: &str) -> Outcome {
     match expected {
         Expected::Error { code, token } => {
@@ -379,6 +417,20 @@ fn check_error(expected: &Expected, err: &JsonataError, stage: &str) -> Outcome 
     }
 }
 
+fn timelimit_failure(watchdog: &Watchdog, result: &JsonataResult) -> Option<Outcome> {
+    if watchdog.started.elapsed() < watchdog.budget {
+        return None;
+    }
+    let limit = watchdog.limit_ms;
+    let evaluation = match result {
+        Ok(_) => "evaluation returned a value".to_string(),
+        Err(error) => format!("evaluation returned {error}"),
+    };
+    Some(Outcome::Fail(format!(
+        "exceeded timelimit of {limit}ms (enforced at {TIMELIMIT_SLACK}x for debug builds), {evaluation}"
+    )))
+}
+
 fn run_test_case(tc: &TestCase) -> Outcome {
     // Parse.
     let parse_result = Parser::parse(&tc.expr);
@@ -396,8 +448,8 @@ fn run_test_case(tc: &TestCase) -> Outcome {
     // Set up environment with stdlib.
     let mut env = Environment::new();
     jsntrs::register_all(&mut env);
-    // A fixture `timelimit` becomes a watchdog that trips the cancellation
-    // flag: a runaway expression fails its case instead of hanging the suite.
+    // Start the fixture budget after compilation and stdlib setup. It covers
+    // the evaluation and its input and variable bindings.
     let watchdog = tc.timelimit.map(start_watchdog);
     if let Some((cancel, _)) = &watchdog {
         env.set_cancel_token(Arc::clone(cancel));
@@ -412,17 +464,13 @@ fn run_test_case(tc: &TestCase) -> Outcome {
     let env = Rc::new(env);
 
     // Evaluate.
-    let result = eval(&arena, root, &tc.input, &env);
+    let result = eval(&Arc::new(arena), root, &tc.input, &env);
 
-    // A tripped watchdog outranks whatever the evaluation reported: the
-    // cancellation surfaces as D3001, which would otherwise read as an
-    // ordinary wrong-code failure.
-    if let Some((cancel, limit)) = watchdog.as_ref().map(|(c, w)| (c, w.limit_ms))
-        && cancel.load(Ordering::Relaxed)
+    // Check elapsed time even if the watchdog thread has yet to run.
+    if let Some((_, watchdog)) = &watchdog
+        && let Some(failure) = timelimit_failure(watchdog, &result)
     {
-        return Outcome::Fail(format!(
-            "exceeded timelimit of {limit}ms (enforced at {TIMELIMIT_SLACK}x for debug builds)"
-        ));
+        return failure;
     }
 
     match (&tc.expected, result) {
@@ -477,13 +525,12 @@ fn run_test_case(tc: &TestCase) -> Outcome {
 ///   reaching the harness would be an invariant violation, not a match.
 /// - With `unordered`, arrays compare as multisets at every depth (the
 ///   reference harness's deep-equal-in-any-order for `"unordered": true`).
-fn values_match(a: &Value, b: &Value, unordered: bool) -> bool {
-    if a.is_sequence() || b.is_sequence() || a.is_function() || b.is_function() {
-        return false;
-    }
-    match (a, b) {
+/// - Ordered cases also compare object key order (INV-KEY-ORDER).
+fn values_match(expected: &Value, actual: &Value, unordered: bool) -> bool {
+    match (expected, actual) {
         (Value::Undefined, Value::Undefined) | (Value::Null, Value::Null) => true,
         (Value::Bool(x), Value::Bool(y)) => x == y,
+        #[expect(clippy::float_cmp, reason = "Fixtures require exact numeric equality")]
         (Value::Number(x), Value::Number(y)) => x == y || (x.is_nan() && y.is_nan()),
         (Value::String(x), Value::String(y)) => x == y,
         (Value::Array(x), Value::Array(y)) => {
@@ -507,11 +554,20 @@ fn values_match(a: &Value, b: &Value, unordered: bool) -> bool {
                     .all(|(p, q)| values_match(p, q, false))
             }
         }
+        (Value::Object(x), Value::Object(y)) if !unordered => {
+            x.len() == y.len()
+                && x.iter()
+                    .zip(y.iter())
+                    .all(|((k, v), (other_key, other_value))| {
+                        k == other_key && values_match(v, other_value, false)
+                    })
+        }
         (Value::Object(x), Value::Object(y)) => {
             x.len() == y.len()
                 && x.iter()
                     .all(|(k, v)| y.get(k).is_some_and(|bv| values_match(v, bv, unordered)))
         }
+        // Includes internal variants, even when the two values have the same type.
         _ => false,
     }
 }
@@ -545,19 +601,10 @@ fn describe(v: &Value) -> String {
     }
 }
 
-/// Known-failing cases exempted from the strict `failed == 0` gate,
-/// as `"group/file.json"` names. Keep this list shrinking: only add an
-/// entry together with a tracking issue, and remove it once fixed. A
-/// listed case that PASSES also fails the suite so stale entries get
-/// pruned.
-const EXPECTED_FAILURES: &[&str] = &[];
-
 /// Why fixture `token` values are counted but not enforced.
 ///
-/// The JSONata documentation specifies error *codes*. It nowhere obliges an
-/// engine to attach a token to an error, and the two token values it shows
-/// appear inside examples introduced with "for example" — illustrations of
-/// one implementation's error object, not a contract.
+/// The JSONata documentation shows two token values, both in illustrative
+/// error objects. See `docs/behaviors.md` §2.0 for error-code provenance.
 ///
 /// The fixtures come from a suite generated by jsonata-js, so their tokens
 /// are that parser's internals. Some are not source tokens at all: S0217's
@@ -571,8 +618,8 @@ const EXPECTED_FAILURES: &[&str] = &[];
 /// jsntrs-hyj made them accurate — but a difference is reported rather than
 /// failed. The count below keeps the field visible: a token expectation that
 /// stops being met shows up in the summary instead of vanishing.
-const TOKEN_FIELD_NOTE: &str = "not enforced: the documentation specifies error codes, not tokens; \
-     the fixtures' tokens are the reference parser's internals (S0217's is an AST node type)";
+const TOKEN_FIELD_NOTE: &str =
+    "informational, fixture tokens reflect the reference parser (S0217's is an AST node type)";
 
 /// Exact number of cases the suite must load and run.
 ///
@@ -581,101 +628,94 @@ const TOKEN_FIELD_NOTE: &str = "not enforced: the documentation specifies error 
 /// total, so a third of a group could vanish unnoticed). Pin the count
 /// instead. This is the single constant to bump when cases are added or
 /// removed — the diff then always says how many, in one line.
-const EXPECTED_CASE_TOTAL: usize = 3126;
+const EXPECTED_CASE_TOTAL: u32 = 3163;
+
+/// Return each fixture and its group-relative label in a stable order.
+fn fixture_files() -> Vec<(String, PathBuf)> {
+    let groups = testdata_dir().join("groups");
+    let mut files = Vec::new();
+    for group in std::fs::read_dir(&groups).expect("cannot read testdata/groups") {
+        let group = group.expect("cannot read group entry");
+        if !group
+            .file_type()
+            .expect("cannot read group file type")
+            .is_dir()
+        {
+            continue;
+        }
+        for entry in std::fs::read_dir(group.path()).expect("cannot read fixture directory") {
+            let entry = entry.expect("cannot read fixture entry");
+            let path = entry.path();
+            if path.extension().is_some_and(|ext| ext == "json") {
+                let name = format!(
+                    "{}/{}",
+                    group.file_name().to_string_lossy(),
+                    entry.file_name().to_string_lossy()
+                );
+                files.push((name, path));
+            }
+        }
+    }
+    files.sort_unstable_by(|a, b| a.1.cmp(&b.1));
+    files
+}
 
 #[test]
 fn conformance_suite() {
-    let groups_dir = testdata_dir().join("groups");
-    let mut total = 0;
+    let mut total = 0_u32;
     let mut passed = 0;
-    let mut failed = 0;
     let mut skipped = 0;
-    let mut xfailed = 0;
     let mut timelimited = 0;
     let mut depth_fixtures = 0;
     let mut token_expectations = 0;
     let mut token_mismatches: Vec<String> = Vec::new();
     let mut failures: Vec<(String, String)> = Vec::new();
-    let mut unexpected_passes: Vec<String> = Vec::new();
 
-    let mut groups: Vec<_> = std::fs::read_dir(&groups_dir)
-        .expect("cannot read testdata/groups")
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
-        .collect();
-    groups.sort_by_key(|e| e.file_name());
-
-    for group in &groups {
-        let group_name = group.file_name();
-        let group_name = group_name.to_string_lossy();
-        let mut cases: Vec<_> = std::fs::read_dir(group.path())
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.path().extension().is_some_and(|ext| ext == "json"))
-            .collect();
-        cases.sort_by_key(|e| e.file_name());
-
-        for case_entry in &cases {
-            let test_cases = load_test_cases(&case_entry.path());
-            if test_cases.is_empty() {
-                total += 1;
+    for (case_name, path) in fixture_files() {
+        let test_cases = match load_test_cases(&path) {
+            Ok(cases) => cases,
+            Err(error) => {
                 skipped += 1;
-                let case_name = format!(
-                    "{}/{}",
-                    group_name,
-                    case_entry.file_name().to_string_lossy()
-                );
-                eprintln!("SKIP {case_name}");
+                eprintln!("SKIP {case_name}: {error}");
                 continue;
             }
-            let case_name = format!(
-                "{}/{}",
-                group_name,
-                case_entry.file_name().to_string_lossy()
-            );
-            let expected_failure = EXPECTED_FAILURES.contains(&case_name.as_str());
-            for tc in &test_cases {
-                total += 1;
-                timelimited += usize::from(tc.timelimit.is_some());
-                depth_fixtures += usize::from(tc.depth.is_some());
-                token_expectations += usize::from(matches!(
-                    tc.expected,
-                    Expected::Error { token: Some(_), .. }
-                ));
-                let outcome = run_test_case(tc);
-                if let Outcome::TokenMismatch { detail } = &outcome {
-                    token_mismatches.push(format!("{case_name}: {detail}"));
+        };
+        for (index, tc) in test_cases.iter().enumerate() {
+            total += 1;
+            timelimited += usize::from(tc.timelimit.is_some());
+            depth_fixtures += usize::from(tc.depth.is_some());
+            token_expectations += usize::from(matches!(
+                tc.expected,
+                Expected::Error { token: Some(_), .. }
+            ));
+            let label = || {
+                if test_cases.len() == 1 {
+                    case_name.clone()
+                } else {
+                    format!("{case_name}[{}]", index + 1)
                 }
-                match outcome {
-                    Outcome::Pass | Outcome::TokenMismatch { .. } if expected_failure => {
-                        passed += 1;
-                        unexpected_passes.push(case_name.clone());
-                    }
-                    Outcome::Pass | Outcome::TokenMismatch { .. } => passed += 1,
-                    Outcome::Fail(_) if expected_failure => {
-                        xfailed += 1;
-                        eprintln!("XFAIL {case_name}");
-                    }
-                    Outcome::Fail(msg) => {
-                        failed += 1;
-                        failures.push((case_name.clone(), msg));
-                    }
+            };
+            match run_test_case(tc) {
+                Outcome::Pass => passed += 1,
+                Outcome::TokenMismatch { detail } => {
+                    passed += 1;
+                    token_mismatches.push(format!("{}: {detail}", label()));
                 }
+                Outcome::Fail(msg) => failures.push((label(), msg)),
             }
         }
     }
 
-    // Print summary.
+    let failed = failures.len();
     eprintln!("\n═══ Conformance Suite Results ═══");
     eprintln!("Total:   {total}");
     eprintln!("Passed:  {passed}");
     eprintln!("Failed:  {failed}");
-    eprintln!("Xfailed: {xfailed}");
     eprintln!("Skipped: {skipped}");
     eprintln!(
         "Pass rate: {:.1}%",
         if total > 0 {
-            passed as f64 / total as f64 * 100.0
+            f64::from(passed) / f64::from(total) * 100.0
         } else {
             0.0
         }
@@ -683,7 +723,7 @@ fn conformance_suite() {
     eprintln!("Timelimit fixtures: {timelimited} (enforced at {TIMELIMIT_SLACK}x by watchdog)");
     eprintln!("Depth fixtures:     {depth_fixtures} ({DEPTH_FIELD_NOTE})");
     eprintln!(
-        "Token fixtures:     {token_expectations} state a token, {} unmet ({TOKEN_FIELD_NOTE})",
+        "Token fixtures:     {token_expectations} state a token, {} differences among matching codes ({TOKEN_FIELD_NOTE})",
         token_mismatches.len(),
     );
 
@@ -701,16 +741,10 @@ fn conformance_suite() {
         }
     }
 
-    // Strict gate: every case passes unless listed in EXPECTED_FAILURES.
-    assert_eq!(failed, 0, "{failed} conformance tests failed unexpectedly");
-    assert!(
-        unexpected_passes.is_empty(),
-        "cases in EXPECTED_FAILURES now pass — remove them: {unexpected_passes:?}"
-    );
-    // A fixture the loader cannot read is a fixture that pins nothing.
+    assert_eq!(failed, 0, "{failed} conformance tests failed");
     assert_eq!(
         skipped, 0,
-        "{skipped} fixture files loaded no cases — see the SKIP lines above"
+        "{skipped} fixture files could not be loaded — see the SKIP lines above"
     );
     // Load sanity: the exact count, not a floor. Bump EXPECTED_CASE_TOTAL in
     // the same commit that adds or removes cases.
@@ -727,6 +761,145 @@ fn conformance_suite() {
 // stops checking: a fixture field parsed and dropped, a comparison that
 // cannot see the difference it is asked about. Each tightening therefore
 // gets a test that fails if it degrades back into a no-op.
+
+#[test]
+fn malformed_fixture_cases_are_rejected() {
+    let cases = [
+        ("[]", "at least one case"),
+        (
+            r#"[{"expr":"1","result":1}, null]"#,
+            "case 2: fixture case must be a JSON object",
+        ),
+        (
+            r#"[{"expr":"1","result":1}, {"result":2}]"#,
+            "case 2: declare exactly one of expr and expr-file",
+        ),
+        (r#"{"expr":"missing"}"#, "declare exactly one expectation"),
+        (
+            r#"{"expr":"missing","undefinedResult":false}"#,
+            "declare exactly one expectation",
+        ),
+        (
+            r#"{"expr":"missing","undefinedResult":true,"result":null}"#,
+            "declare exactly one expectation",
+        ),
+        (
+            r#"{"expr":"1","expr-file":"another.jsonata","result":1}"#,
+            "declare exactly one of expr and expr-file",
+        ),
+        (
+            r#"{"expr":"1","expr":"2","result":1}"#,
+            "duplicate field `expr`",
+        ),
+        (
+            r#"{"expr":"1","dataset":"dataset5","data":null,"result":1}"#,
+            "declare at most one of dataset and data",
+        ),
+        (r#"{"expr":"1","dataset":false,"result":1}"#, "invalid type"),
+        (r#"{"expr":"1","timelimit":"1","result":1}"#, "invalid type"),
+        (r#"{"expr":"1","depth":-1,"result":1}"#, "invalid value"),
+        (
+            r#"{"expr":"1","unordered":null,"result":1}"#,
+            "invalid type",
+        ),
+        (r#"{"expr":"1","bindings":[],"result":1}"#, "invalid type"),
+        (r#"{"expr":"1","token":"x","result":1}"#, "token requires"),
+        (r#"{"expr":"1","code":null,"result":1}"#, "invalid type"),
+        (
+            r#"{"expr":"1","error":["T1006"]}"#,
+            "error must be a JSON object",
+        ),
+        (r#"{"expr":"1","error":{}}"#, "missing field `code`"),
+        (
+            r#"{"expr":"1","error":{"code":"T1006","token":7}}"#,
+            "invalid type",
+        ),
+        (
+            r#"{"expr":"1","error":{"code":"T1006","code":"T2010"}}"#,
+            "duplicate field `code`",
+        ),
+        (
+            r#"{"expr":"'\\uD800'","result":"\uD800"}"#,
+            "invalid fixture case",
+        ),
+        (r#"{"expr":"1","result":1} 2"#, "trailing characters"),
+    ];
+    for (fixture, message) in cases {
+        let error = parse_test_cases(fixture, Path::new(".")).unwrap_err();
+        assert!(
+            error.contains(message),
+            "{fixture}: expected {message:?}, got {error:?}",
+        );
+    }
+}
+
+#[test]
+fn fixture_null_and_missing_values_keep_their_meaning() {
+    let cases = parse_test_cases(
+        r#"[
+            {"expr":"$","dataset":null,"data":null,"result":null,"description":"inline null"},
+            {"expr":"$","dataset":null,"undefinedResult":true},
+            {"expr":"$n","bindings":{"n":null},"result":null,"timelimit":10000,"depth":3}
+        ]"#,
+        Path::new("."),
+    )
+    .unwrap();
+    assert_eq!(cases.len(), 3);
+    assert_eq!(cases[2].timelimit, Some(10_000));
+    assert_eq!(cases[2].depth, Some(3));
+    for case in &cases {
+        let outcome = run_test_case(case);
+        assert!(matches!(outcome, Outcome::Pass), "{case:?}: {outcome:?}");
+    }
+}
+
+#[test]
+fn ordered_fixture_checks_nested_object_key_order() {
+    let cases = parse_test_cases(
+        r#"[
+            {"expr":"[{\"z\":1,\"a\":2}]","result":[{"z":1,"a":2}]},
+            {"expr":"[{\"a\":2,\"z\":1}]","result":[{"z":1,"a":2}]},
+            {"expr":"[{\"a\":2,\"z\":1}]","result":[{"z":1,"a":2}],"unordered":true}
+        ]"#,
+        Path::new("."),
+    )
+    .unwrap();
+    assert!(matches!(run_test_case(&cases[0]), Outcome::Pass));
+    match run_test_case(&cases[1]) {
+        Outcome::Fail(detail) => {
+            assert!(detail.contains(r#"expected: [{"z":1,"a":2}]"#));
+            assert!(detail.contains(r#"actual:   [{"a":2,"z":1}]"#));
+        }
+        outcome => panic!("reordered keys passed: {outcome:?}"),
+    }
+    assert!(matches!(run_test_case(&cases[2]), Outcome::Pass));
+}
+
+#[test]
+fn fixture_tokens_are_reported_after_matching_the_code() {
+    let cases = parse_test_cases(
+        r#"[
+            {"expr":"$unknown()","code":"T1006","token":"reference"},
+            {"expr":"$unknown()","error":{"code":"T1006","token":"reference"}},
+            {"expr":"$unknown()","error":{"code":"T2010","token":"reference"}}
+        ]"#,
+        Path::new("."),
+    )
+    .unwrap();
+    for case in &cases[..2] {
+        match run_test_case(case) {
+            Outcome::TokenMismatch { detail } => {
+                assert!(detail.contains("error T1006"));
+                assert!(detail.contains("fixture states token \"reference\""));
+            }
+            outcome => panic!("expected informational token difference, got {outcome:?}"),
+        }
+    }
+    match run_test_case(&cases[2]) {
+        Outcome::Fail(detail) => assert!(detail.contains("expected error T2010")),
+        outcome => panic!("wrong code did not fail: {outcome:?}"),
+    }
+}
 
 /// A fixture `timelimit` must be able to fail a case.
 ///
@@ -747,24 +920,38 @@ fn timelimit_can_fail_a_runaway_case() {
         depth: None,
     };
     match run_test_case(&tc) {
-        Outcome::Fail(msg) => assert!(
-            msg.contains("exceeded timelimit"),
-            "runaway case failed for the wrong reason: {msg}"
-        ),
+        Outcome::Fail(msg) => {
+            assert!(msg.contains("exceeded timelimit"), "{msg}");
+            assert!(msg.contains("evaluation returned D3001"), "{msg}");
+        }
         other => panic!("timelimit not enforced: {other:?}"),
     }
 }
 
-/// A `timelimit` no case can exceed must not fail that case.
 #[test]
-fn timelimit_leaves_a_fast_case_alone() {
+fn elapsed_timelimit_rejects_a_result_without_a_watchdog_thread() {
+    let watchdog = Watchdog {
+        done: Arc::new(AtomicBool::new(false)),
+        limit_ms: 0,
+        started: Instant::now(),
+        budget: Duration::ZERO,
+    };
+    let result = Ok(Value::Number(2.0));
+    match timelimit_failure(&watchdog, &result) {
+        Some(Outcome::Fail(detail)) => assert!(detail.contains("exceeded timelimit of 0ms")),
+        outcome => panic!("successful late evaluation was accepted: {outcome:?}"),
+    }
+}
+
+#[test]
+fn max_timelimit_leaves_a_fast_case_alone() {
     let tc = TestCase {
         expr: "1 + 1".to_string(),
         input: Value::Undefined,
         expected: Expected::Result(Value::Number(2.0)),
         bindings: Vec::new(),
         unordered: false,
-        timelimit: Some(10_000),
+        timelimit: Some(u64::MAX),
         depth: None,
     };
     assert!(matches!(run_test_case(&tc), Outcome::Pass));
@@ -821,6 +1008,11 @@ fn numbers_compare_exactly() {
         );
     }
     assert!(values_match(&one, &Value::Number(1.0), false));
+    assert!(values_match(
+        &Value::Number(-0.0),
+        &Value::Number(0.0),
+        false
+    ));
 }
 
 /// Fixtures with lone surrogate escapes load through the ordinary path,
@@ -836,7 +1028,7 @@ fn lone_surrogate_fixtures_load_faithfully() {
             .join("groups")
             .join(group)
             .join("case002.json");
-        let cases = load_test_cases(&path);
+        let cases = load_test_cases(&path).unwrap_or_else(|error| panic!("{group}: {error}"));
         assert_eq!(cases.len(), 1, "{group}/case002.json must load one case");
         let tc = &cases[0];
         // The nested `error` object, not just a top-level `code`.

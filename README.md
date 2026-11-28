@@ -1,9 +1,8 @@
 # jsntrs
 
-A [JSONata](https://jsonata.org) 2.x query and transformation engine in
-Rust, compiling native and to WebAssembly. All 3,092 cases of the ported
-JSONata conformance suite pass, and the gate is strict: `cargo test` fails
-on a single regression.
+A [JSONata](https://jsonata.org) 2.x query and transformation engine for
+native Rust and WebAssembly. The conformance suite contains 3,163 cases.
+`cargo test` fails if any case fails or is skipped.
 
 The engine crate lives in [`crates/jsntrs`](crates/jsntrs/) — see its
 [README](crates/jsntrs/README.md) for the library API, cargo features, and
@@ -28,7 +27,7 @@ fn main() -> Result<(), JsonataError> {
 | Path | What |
 |---|---|
 | `crates/jsntrs/` | The engine crate (library, wasm bindings, criterion benches, fuzz targets) |
-| `testdata/` | Conformance suite: 176 groups, 3,092 cases (seeded from jsonata-js, since extended and in places deliberately divergent — see `testdata/NOTICE` and `docs/spec.md`) |
+| `testdata/` | Conformance cases from jsonata-js and this project. See `testdata/NOTICE` and `docs/spec.md` for provenance and behavior. |
 | `docs/` | Behavioral spec and reference docs distilled from the Go reference implementation |
 | `bench/` | Optional cross-engine benchmark harness (jsonata-js, Go gnata, jsonata-core, jsonata-rs) — see `bench/README.md` |
 | `scripts/build-wasm.sh` | Optimized WASM build (wasm-pack + wasm-opt → `pkg/`); wasm-opt is required |
@@ -37,22 +36,48 @@ fn main() -> Result<(), JsonataError> {
 ## WASM + playground
 
 ```sh
-./scripts/build-wasm.sh          # → pkg/jsntrs_bg.wasm (~830 KB), pkg/jsntrs.js
+./scripts/build-wasm.sh          # writes pkg/jsntrs_bg.wasm and pkg/jsntrs.js
 python3 -m http.server 8000      # then open http://localhost:8000/playground.html
 ```
 
-The ~830 KB is the post-`wasm-opt` size, so a missing wasm-opt (binaryen) is
-an error rather than a silently larger module. `--allow-unoptimized` builds
-one anyway: it warns, says `UNOPTIMIZED` in the final line, and exits 3.
+The script uses `wasm-opt` from Binaryen and prints the final module size.
+If Binaryen is unavailable, `--allow-unoptimized` skips the final `wasm-opt` pass and exits with status 3.
 
 ## Development
 
+The minimum supported Rust version is 1.100. Install Rust with
+[rustup](https://rustup.rs/). This repository selects the
+stable toolchain and includes Clippy and rustfmt. Run these commands from
+the repository root.
+
 ```sh
-cargo test --workspace                             # conformance gate is strict
-cargo clippy --workspace --release --all-targets   # budget: 0 warnings, 0 errors
+rustup update stable
+cargo test --locked --workspace
+cargo build --locked --workspace --release
+cargo clippy --locked --workspace --release --all-targets -- -D warnings
+cargo clippy --locked --workspace --release --all-targets --all-features -- -D warnings
+cargo clippy --locked --manifest-path crates/jsntrs/fuzz/Cargo.toml --bins -- -D warnings
 cargo fmt --all --check
-cargo check -p jsntrs --target wasm32-unknown-unknown --no-default-features --features regex-lite
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --all-features --no-deps
 ```
+
+To build the WebAssembly crate, install its target and build with `regex-lite`.
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo clippy --locked -p jsntrs --release --target wasm32-unknown-unknown --no-default-features --features regex-lite --lib -- -D warnings
+cargo build --locked -p jsntrs --release --target wasm32-unknown-unknown --no-default-features --features regex-lite
+```
+
+CI tests each regex backend and their combined feature configuration. CI builds
+the native documentation with default features and with all features enabled.
+It also checks links in private API documentation and builds the WebAssembly
+documentation on current stable Rust.
+Cargo, Clippy, and rustdoc warnings fail the workflow.
+
+After `./scripts/build-wasm.sh`, run `node --test crates/jsntrs/tests/wasm-api.mjs`
+to test the browser API.
 
 ## Provenance
 

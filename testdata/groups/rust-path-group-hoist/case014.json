@@ -1,0 +1,28 @@
+{
+    "expr": "a.b{\"n\": $count(c), \"k\": $}.{\"n\": n, \"values\": k.c}",
+    "data": [
+        {
+            "a": {
+                "b": {
+                    "c": 1
+                }
+            }
+        },
+        {
+            "a": {
+                "b": {
+                    "c": 2
+                }
+            }
+        }
+    ],
+    "bindings": {},
+    "result": {
+        "n": 2,
+        "values": [
+            1,
+            2
+        ]
+    },
+    "comment": "The Reduce stage ends the current path, and the following dot starts a new path from the group object. https://docs.jsonata.org/processing#jsonata-path-processing"
+}

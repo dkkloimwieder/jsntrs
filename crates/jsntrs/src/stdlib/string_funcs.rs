@@ -5,6 +5,8 @@
 use std::rc::Rc;
 
 use crate::error::{JsonataError, JsonataResult};
+use crate::evaluator::Environment;
+use crate::parser::AstArena;
 use crate::value::Value;
 use base64::Engine;
 
@@ -213,10 +215,11 @@ pub fn fn_uppercase(args: &[Value], focus: &Value) -> JsonataResult {
     }
     match arg {
         Value::String(s) => Ok(Value::String(s.to_uppercase())),
-        _ => Err(JsonataError::new(
-            context_arg_code(from_focus),
+        _ if from_focus => Err(JsonataError::new(
+            "T0411",
             "$uppercase: argument must be a string",
         )),
+        _ => Err(JsonataError::argument_type_mismatch(1)),
     }
 }
 
@@ -228,10 +231,11 @@ pub fn fn_lowercase(args: &[Value], focus: &Value) -> JsonataResult {
     }
     match arg {
         Value::String(s) => Ok(Value::String(s.to_lowercase())),
-        _ => Err(JsonataError::new(
-            context_arg_code(from_focus),
+        _ if from_focus => Err(JsonataError::new(
+            "T0411",
             "$lowercase: argument must be a string",
         )),
+        _ => Err(JsonataError::argument_type_mismatch(1)),
     }
 }
 
@@ -324,7 +328,12 @@ pub fn fn_pad(args: &[Value], _focus: &Value) -> JsonataResult {
     }
 }
 
-pub fn fn_contains(args: &[Value], focus: &Value) -> JsonataResult {
+pub fn fn_contains(
+    args: &[Value],
+    focus: &Value,
+    env: &Rc<Environment>,
+    arena: &AstArena,
+) -> JsonataResult {
     // When called with 1 arg in path context, use focus as the string.
     let (str_arg, pattern_arg, from_focus) = if args.len() >= 2 {
         (&args[0], &args[1], false)
@@ -350,6 +359,9 @@ pub fn fn_contains(args: &[Value], focus: &Value) -> JsonataResult {
     };
     match pattern_arg {
         Value::String(sub) => Ok(Value::Bool(s.contains(&**sub))),
+        Value::Function(matcher) => {
+            super::regex::contains_matcher(s, matcher, env, arena).map(Value::Bool)
+        }
         Value::Object(obj) if obj.contains_key("pattern") => {
             // Regex object — use compile_regex to properly handle flags.
             if let Some(Value::String(pat)) = obj.get("pattern") {
@@ -372,7 +384,12 @@ pub fn fn_contains(args: &[Value], focus: &Value) -> JsonataResult {
     }
 }
 
-pub fn fn_split(args: &[Value], _focus: &Value) -> JsonataResult {
+pub fn fn_split(
+    args: &[Value],
+    _focus: &Value,
+    env: &Rc<Environment>,
+    arena: &AstArena,
+) -> JsonataResult {
     if args.is_empty() {
         return Err(JsonataError::new(
             "T0410",
@@ -469,12 +486,7 @@ pub fn fn_split(args: &[Value], _focus: &Value) -> JsonataResult {
                 vec![Value::String(s.into())]
             }
         }
-        Value::Function(_) => {
-            return Err(JsonataError::new(
-                "T1010",
-                "$split: second argument must be a string or regex",
-            ));
-        }
+        Value::Function(matcher) => super::regex::split_matcher(s, matcher, limit, env, arena)?,
         _ => {
             return Err(JsonataError::new(
                 "T0410",
@@ -769,18 +781,18 @@ mod tests {
 
     #[test]
     fn split_supports_limits_and_char_mode() {
-        assert_eq!(strings(fn_split(&[s("a,b,c"), s(",")], U)), ["a", "b", "c"]);
-        assert_eq!(
-            strings(fn_split(&[s("a,b,c"), s(","), n(2.0)], U)),
-            ["a", "b"]
-        );
+        let env = Rc::new(Environment::new());
+        let arena = AstArena::new();
+        let split = |args: &[Value]| fn_split(args, U, &env, &arena);
+        assert_eq!(strings(split(&[s("a,b,c"), s(",")])), ["a", "b", "c"]);
+        assert_eq!(strings(split(&[s("a,b,c"), s(","), n(2.0)])), ["a", "b"]);
         // Empty separator splits into characters.
         assert_eq!(
-            strings(fn_split(&[s("héllo"), s("")], U)),
+            strings(split(&[s("héllo"), s("")])),
             ["h", "é", "l", "l", "o"]
         );
         // Negative limit is an error.
-        assert_eq!(code(fn_split(&[s("a,b"), s(","), n(-1.0)], U)), "D3020");
+        assert_eq!(code(split(&[s("a,b"), s(","), n(-1.0)])), "D3020");
     }
 
     #[test]

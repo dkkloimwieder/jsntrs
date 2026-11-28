@@ -7,11 +7,13 @@
 pub mod ast;
 pub mod process;
 
-pub use ast::{AstArena, BinaryOp, Expr, GroupExpr, NodeId, Signature, SortTerm, UnaryOp};
+pub use ast::{
+    AstArena, BinaryOp, Expr, GroupExpr, NodeId, Signature, SortTerm, TemplatePart, UnaryOp,
+};
 pub use process::process_ast;
 
 use crate::error::JsonataError;
-use crate::lexer::{Lexer, Token, TokenType};
+use crate::lexer::{Lexer, SourceComments, TEMPLATE_DELIMITER_LEN, Token, TokenType};
 
 /// Maximum nesting depth for expressions. Prevents stack overflow from deeply
 /// nested input like `-(-(-(-(...)))) `.
@@ -27,6 +29,14 @@ pub struct Parser {
     infix: bool,
     arena: AstArena,
     depth: usize,
+    template_parts: usize,
+}
+
+/// Syntax tree and original comment locations for source-based tools.
+pub(crate) struct ParsedSource {
+    pub arena: AstArena,
+    pub root: NodeId,
+    pub comments: SourceComments,
 }
 
 impl Parser {
@@ -36,28 +46,48 @@ impl Parser {
     /// # Errors
     /// Returns a `JsonataError` with an S0xxx code for syntax errors.
     pub fn parse(src: &str) -> Result<(AstArena, NodeId), JsonataError> {
-        let mut parser = Self {
+        let mut parser = Self::new(src);
+        let root = parser.parse_root()?;
+        Ok((parser.arena, root))
+    }
+
+    pub(crate) fn parse_with_comments(src: &str) -> Result<ParsedSource, JsonataError> {
+        let mut parser = Self::new(src);
+        parser.lex.comments = Some(SourceComments::default());
+        let root = parser.parse_root()?;
+        Ok(ParsedSource {
+            arena: parser.arena,
+            root,
+            comments: parser.lex.comments.unwrap_or_default(),
+        })
+    }
+
+    fn new(src: &str) -> Self {
+        Self {
             lex: Lexer::new(src),
             token: Token::eof(),
             infix: false,
             arena: AstArena::new(),
             depth: 0,
-        };
-        // Prime the token stream
-        parser.advance()?;
-        if parser.token.typ == TokenType::EOF {
-            return Ok((parser.arena, NodeId::EMPTY));
+            template_parts: 0,
         }
-        let root = parser.expression(0)?;
-        if parser.token.typ != TokenType::EOF {
+    }
+
+    fn parse_root(&mut self) -> Result<NodeId, JsonataError> {
+        self.advance()?;
+        if self.token.typ == TokenType::EOF {
+            return Ok(NodeId::EMPTY);
+        }
+        let root = self.expression(0)?;
+        if self.token.typ != TokenType::EOF {
             return Err(parse_error(
                 "S0201",
-                &format!("unexpected token: {}", parser.token.value),
-                parser.token.pos,
+                &format!("unexpected token: {}", self.token.value),
+                self.token.pos,
             )
-            .with_token(parser.token.value.clone()));
+            .with_token(std::mem::take(&mut self.token.value)));
         }
-        Ok((parser.arena, root))
+        Ok(root)
     }
 
     // ── Token management ─────────────────────────────────────────────
@@ -203,6 +233,7 @@ impl Parser {
                     pos: tok.pos,
                 })?)
             }
+            TokenType::TemplateStart => self.parse_template(tok.pos),
             TokenType::Number => {
                 self.infix = true;
                 self.advance()?;
@@ -443,6 +474,72 @@ impl Parser {
             )
             .with_token(tok.value)),
         }
+    }
+
+    fn parse_template(&mut self, pos: usize) -> Result<NodeId, JsonataError> {
+        self.advance_prefix()?;
+        let mut parts = Vec::new();
+        while self.token.typ != TokenType::TemplateEnd {
+            // Text and empty braces do not allocate AST nodes.
+            if self.template_parts >= AstArena::MAX_NODES {
+                return Err(parse_error(
+                    "S0210",
+                    "expression too complex (too many template parts)",
+                    self.token.pos,
+                ));
+            }
+            self.template_parts += 1;
+            let start = self.token.pos;
+            let part = match self.token.typ {
+                TokenType::TemplateText => {
+                    let value = std::mem::take(&mut self.token.value);
+                    self.advance_prefix()?;
+                    TemplatePart::Text {
+                        value,
+                        source: start..self.token.pos,
+                    }
+                }
+                TokenType::TemplateExprStart => {
+                    self.advance_prefix()?;
+                    let node = if self.token.typ == TokenType::TemplateExprEnd {
+                        NodeId::EMPTY
+                    } else {
+                        self.expression(0)?
+                    };
+                    let close = self.token.pos;
+                    if self.token.typ != TokenType::TemplateExprEnd {
+                        return Err(parse_error(
+                            "S0202",
+                            "expected } to close interpolation",
+                            close,
+                        )
+                        .with_token(std::mem::take(&mut self.token.value))
+                        .with_value("}"));
+                    }
+                    self.advance_prefix()?;
+                    TemplatePart::Expr {
+                        node,
+                        source: start..close + 1,
+                    }
+                }
+                _ => {
+                    return Err(parse_error("S0202", "expected a template part", start)
+                        .with_token(std::mem::take(&mut self.token.value)));
+                }
+            };
+            parts.push(part);
+        }
+        let end = self.token.pos + TEMPLATE_DELIMITER_LEN;
+        self.infix = true;
+        self.advance()?;
+        self.arena.alloc(Expr::Template {
+            parts,
+            pos,
+            end,
+            keep_array: false,
+            focus: None,
+            index: None,
+        })
     }
 
     // ── LED (infix) handlers ─────────────────────────────────────────
@@ -1063,6 +1160,7 @@ impl Parser {
             | Expr::Function { keep_array, .. }
             | Expr::Sort { keep_array, .. }
             | Expr::Block { keep_array, .. }
+            | Expr::Template { keep_array, .. }
             | Expr::Unary { keep_array, .. }
             | Expr::Wildcard { keep_array, .. }
             | Expr::Descendant { keep_array, .. } => {
@@ -1105,7 +1203,7 @@ impl Parser {
             Expr::Binary { focus, .. } => *focus = Some(name),
             Expr::Variable { focus, .. } => *focus = Some(name),
             Expr::Sort { focus, .. } => *focus = Some(name),
-            Expr::Block { focus, .. } => *focus = Some(name),
+            Expr::Block { focus, .. } | Expr::Template { focus, .. } => *focus = Some(name),
             _ => {}
         }
     }
@@ -1116,7 +1214,7 @@ impl Parser {
             Expr::Binary { index, .. } => *index = Some(name),
             Expr::Variable { index, .. } => *index = Some(name),
             Expr::Sort { index, .. } => *index = Some(name),
-            Expr::Block { index, .. } => *index = Some(name),
+            Expr::Block { index, .. } | Expr::Template { index, .. } => *index = Some(name),
             _ => {}
         }
     }
@@ -1202,6 +1300,43 @@ mod tests {
     fn parse_string() {
         let (arena, root) = parse(r#""hello""#);
         assert!(matches!(arena.get(root), Expr::StringLit { value, .. } if value == "hello"));
+    }
+
+    #[test]
+    fn parse_template_reports_source_byte_offsets() {
+        for (source, code, position, token, value) in [
+            ("«é", "S0107", 4, "", Some("»")),
+            ("<<é»", "S0107", 6, "", Some(">>")),
+            ("«🙂}»", "S0108", 6, "}", None),
+            ("«{é", "S0203", 5, "(end)", Some("}")),
+            ("«{1;2}»", "S0202", 4, ";", Some("}")),
+            (r"«é\q»", "S0103", 5, "q", None),
+            (r"«é\u+123»", "S0104", 5, "", None),
+            ("«é\\", "S0103", 5, "", None),
+        ] {
+            let error = Parser::parse(source).unwrap_err();
+            assert_eq!(error.code, code, "{source:?}");
+            assert_eq!(error.position, Some(position), "{source:?}");
+            assert_eq!(error.token, token, "{source:?}");
+            assert_eq!(error.value.as_deref(), value, "{source:?}");
+        }
+    }
+
+    #[test]
+    fn parse_template_obeys_depth_and_part_limits() {
+        let deep = format!(
+            "{}0{}",
+            "«{".repeat(MAX_PARSE_DEPTH),
+            "}»".repeat(MAX_PARSE_DEPTH)
+        );
+        let error = Parser::parse(&deep).unwrap_err();
+        assert_eq!(error.code, "S0210");
+        assert_eq!(error.position, Some("«{".len() * MAX_PARSE_DEPTH));
+
+        let wide = format!("<<{}>>", "{}".repeat(AstArena::MAX_NODES + 1));
+        let error = Parser::parse(&wide).unwrap_err();
+        assert_eq!(error.code, "S0210");
+        assert_eq!(error.position, Some(2 + 2 * AstArena::MAX_NODES));
     }
 
     #[test]

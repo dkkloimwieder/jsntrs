@@ -1,15 +1,28 @@
-//! Regex support: $match, $replace, and regex compilation helpers.
+//! Regex literals, matcher continuations, and regex-aware builtins.
 //!
 //! Port of Go `functions/string_match_replace.go` and `internal/evaluator/eval_regex.go`.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ops::Range;
 use std::rc::Rc;
+
+use compact_str::CompactString;
+use foldhash::fast::RandomState;
 
 // Backend selection: `regex` wins when both features are enabled.
 #[cfg(feature = "regex")]
-use regex::{Captures, Match, Regex, escape as regex_escape};
+use regex::{Captures, Match, Regex};
 
 #[cfg(all(feature = "regex-lite", not(feature = "regex")))]
-use regex_lite::{Captures, Match, Regex, escape as regex_escape};
+use regex_lite::{Captures, Match, Regex};
+
+// Both crates escape the same metacharacters. Use the lightweight helper
+// whenever it is enabled, including when the full engine compiles the pattern.
+#[cfg(all(feature = "regex", not(feature = "regex-lite")))]
+use regex::escape as regex_escape;
+#[cfg(feature = "regex-lite")]
+use regex_lite::escape as regex_escape;
 
 #[cfg(not(any(feature = "regex", feature = "regex-lite")))]
 compile_error!(
@@ -17,9 +30,9 @@ compile_error!(
 );
 
 use crate::error::{JsonataError, JsonataResult};
-use crate::evaluator::{Environment, FunctionValue, call_function};
+use crate::evaluator::{Environment, FunctionValue, call_function, collapse_sequence};
 use crate::parser::AstArena;
-use crate::value::Value;
+use crate::value::{ObjectMap, Value};
 
 /// Compiled regexes cached per thread, keyed by `"<flags>\0<pattern>"`
 /// (flags first — they're short and `'\0'` can never appear in them).
@@ -34,14 +47,72 @@ const REGEX_CACHE_CAP: usize = 256;
 const LITERAL_MARKER: char = '\u{1}';
 
 thread_local! {
-    static REGEX_CACHE: std::cell::RefCell<
-        std::collections::HashMap<compact_str::CompactString, Rc<Regex>, foldhash::fast::RandomState>,
-    > = std::cell::RefCell::new(std::collections::HashMap::default());
+    static REGEX_CACHE: RefCell<HashMap<CompactString, Rc<Regex>, RandomState>> =
+        RefCell::new(HashMap::default());
+    static LITERAL_CACHE: RefCell<HashMap<CompactString, Rc<RegexMatcher>, RandomState>> =
+        RefCell::new(HashMap::default());
 }
 
-fn cache_key(flags_component: &str, pattern: &str) -> compact_str::CompactString {
-    let mut key =
-        compact_str::CompactString::with_capacity(flags_component.len() + 1 + pattern.len());
+/// A callable regex literal. Builtins can use its compiled pattern directly
+/// when they do not need to materialize a matcher protocol object.
+#[derive(Debug)]
+pub struct RegexMatcher {
+    regex: Result<Rc<Regex>, JsonataError>,
+}
+
+impl RegexMatcher {
+    pub(crate) fn call(&self, args: &[Value]) -> JsonataResult {
+        let Some(Value::String(subject)) = args.first() else {
+            return Ok(Value::Undefined);
+        };
+        let regex = self
+            .compiled()
+            .map_err(|err| JsonataError::new("D1002", format!("invalid regex: {}", err.message)))?;
+        regex_match_object(regex, &Rc::from(subject.as_str()), None)
+    }
+
+    fn compiled(&self) -> JsonataResult<&Rc<Regex>> {
+        self.regex.as_ref().map_err(Clone::clone)
+    }
+}
+
+pub(crate) fn regex_literal(pattern: &str, flags: &str) -> Value {
+    Value::Function(Box::new(FunctionValue::Regex(cached_matcher(
+        pattern, flags,
+    ))))
+}
+
+fn cached_matcher(pattern: &str, flags: &str) -> Rc<RegexMatcher> {
+    let key = cache_key(flags, pattern);
+    LITERAL_CACHE.with(|cache| {
+        if let Some(matcher) = cache.borrow().get(key.as_str()) {
+            return Rc::clone(matcher);
+        }
+        let matcher = Rc::new(RegexMatcher {
+            regex: cached_or_compile(key.clone(), || compile_regex_uncached(pattern, flags)),
+        });
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= REGEX_CACHE_CAP {
+            cache.clear();
+        }
+        cache.insert(key, Rc::clone(&matcher));
+        matcher
+    })
+}
+
+pub(crate) fn call_pattern_object(piped: &Value, pattern_object: &ObjectMap) -> JsonataResult {
+    let Some(pattern) = pattern_object.get("pattern").and_then(Value::as_str) else {
+        return Ok(Value::Undefined);
+    };
+    let flags = pattern_object
+        .get("flags")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    cached_matcher(pattern, flags).call(std::slice::from_ref(piped))
+}
+
+fn cache_key(flags_component: &str, pattern: &str) -> CompactString {
+    let mut key = CompactString::with_capacity(flags_component.len() + 1 + pattern.len());
     key.push_str(flags_component);
     key.push('\0');
     key.push_str(pattern);
@@ -96,7 +167,7 @@ fn compile_regex_uncached(pattern: &str, flags: &str) -> Result<Regex, JsonataEr
     Regex::new(&full).map_err(|e| JsonataError::new("D3137", format!("invalid regex: {e}")))
 }
 
-/// Compile a regex from a Value (string or regex object {pattern, flags}).
+/// Resolve a literal regex, a string pattern, or a legacy pattern object.
 fn compile_regex_arg(v: &Value) -> Result<Rc<Regex>, JsonataError> {
     match v {
         Value::String(s) => {
@@ -121,17 +192,23 @@ fn compile_regex_arg(v: &Value) -> Result<Rc<Regex>, JsonataError> {
             };
             compile_regex(pattern, flags)
         }
-        _ => Err(JsonataError::new(
-            "T0410",
-            "expected a string or regex pattern",
-        )),
+        Value::Function(func) => match func.unrooted() {
+            FunctionValue::Regex(matcher) => matcher.compiled().map(Rc::clone),
+            _ => Err(pattern_type_error()),
+        },
+        _ => Err(pattern_type_error()),
     }
+}
+
+fn pattern_type_error() -> JsonataError {
+    JsonataError::new("T0410", "expected a string or regex pattern")
 }
 
 /// Running (byte offset, char count) cursor over a subject string. Matches
 /// arrive in ascending order, so each char-index computation advances from
 /// the previous position instead of recounting from the start of the string
 /// — which made many-match `$match`/`$replace` quadratic.
+#[derive(Clone, Copy)]
 struct CharCursor {
     byte: usize,
     chars: usize,
@@ -148,52 +225,93 @@ impl CharCursor {
         self.byte = byte_pos;
         self.chars
     }
+
+    /// Translate a nondecreasing code-point offset back to a byte boundary.
+    fn byte_index(&mut self, s: &str, char_pos: usize) -> Option<usize> {
+        let advance = char_pos.checked_sub(self.chars)?;
+        if advance > 0 {
+            let (offset, ch) = s[self.byte..].char_indices().nth(advance - 1)?;
+            self.byte += offset + ch.len_utf8();
+            self.chars = char_pos;
+        }
+        Some(self.byte)
+    }
 }
 
-/// Build the documented regex-match object: `{match, index, groups}`.
-///
-/// The shape is specified verbatim by docs.jsonata.org String Functions,
-/// `$match`: "The object contains the following fields: `match` - the
-/// substring that was matched by the regex. `index` - the offset (starting
-/// at zero) within `str` of this match. `groups` - if the regex contains
-/// capturing groups (parentheses), this contains an array of strings
-/// representing each captured group." The same page's `$replace` entry binds
-/// the replacement callback to that same shape: "The replacement function
-/// must take a single parameter which will be the object structure of a
-/// regex match as described in the `$match` function". So both callers here
-/// build the identical object (jsntrs-eet).
-///
-/// `index` is a **character (Unicode code point) offset**, not a byte or a
-/// UTF-16 code-unit offset. The documentation calls it "the offset ...
-/// within `str`", and every other position in the language is counted in
-/// characters: `$length` "returns the number of characters in the string
-/// `str`" and `$substring` returns "the characters in ... `str` starting at
-/// position `start` (zero-offset)". jsntrs counts all three in code points,
-/// so `$substring(s, $match(s, re).index)` starts exactly at the match.
-///
-/// There is no `end` field: the documentation lists three fields and no
-/// more, and `end` is derivable as `index + $length(match)`. `end` survives
-/// only on the *matcher-protocol* object — the one `~> /regex/` yields and
-/// the one a custom matcher function must return — which is a different
-/// structure (it also carries `next`) and is consumed, not published, by
-/// `$match`.
-fn build_match_object(s: &str, caps: &Captures, m: &Match, cursor: &mut CharCursor) -> Value {
-    let match_str: compact_str::CompactString = m.as_str().into();
-    let index = cursor.char_index(s, m.start()) as f64;
-
-    let mut groups = Vec::new();
-    for i in 1..caps.len() {
-        match caps.get(i) {
-            Some(g) => groups.push(Value::String(g.as_str().into())),
-            None => groups.push(Value::String("".into())),
-        }
+fn regex_match_object(
+    regex: &Rc<Regex>,
+    subject: &Rc<str>,
+    previous_end: Option<CharCursor>,
+) -> JsonataResult {
+    let mut cursor = previous_end.unwrap_or_else(CharCursor::new);
+    let Some(mut caps) = regex.captures_at(subject, cursor.byte) else {
+        return Ok(Value::Undefined);
+    };
+    let mut m = whole_match(&caps)?;
+    // The backend's captures iterator skips empty matches ending at the
+    // preceding match's end. Mirror its progress at a UTF-8 boundary.
+    if previous_end.is_some() && m.end() == cursor.byte {
+        let Some(ch) = subject[cursor.byte..].chars().next() else {
+            return Ok(Value::Undefined);
+        };
+        let Some(after_empty) = regex.captures_at(subject, cursor.byte + ch.len_utf8()) else {
+            return Ok(Value::Undefined);
+        };
+        caps = after_empty;
+        m = whole_match(&caps)?;
     }
+    let start = cursor.char_index(subject, m.start());
+    let end = cursor.char_index(subject, m.end());
+    let regex = Rc::clone(regex);
+    let subject = Rc::clone(subject);
+    let next: Rc<crate::evaluator::BuiltinFn> =
+        Rc::new(move |_, _| regex_match_object(&regex, &subject, Some(cursor)));
 
-    let mut obj = crate::value::ObjectMap::default();
-    obj.insert("match".into(), Value::String(match_str));
-    obj.insert("index".into(), Value::Number(index));
-    obj.insert("groups".into(), Value::Array(Rc::from(groups)));
+    let mut obj = ObjectMap::default();
+    obj.insert("match".into(), Value::String(m.as_str().into()));
+    obj.insert("start".into(), Value::Number(start as f64));
+    obj.insert("end".into(), Value::Number(end as f64));
+    obj.insert("groups".into(), Value::Array(capture_groups(&caps)));
+    obj.insert(
+        "next".into(),
+        Value::Function(Box::new(FunctionValue::Builtin(next))),
+    );
+    Ok(Value::Object(Rc::new(obj)))
+}
+
+fn whole_match<'s>(captures: &Captures<'s>) -> JsonataResult<Match<'s>> {
+    captures
+        .get(0)
+        .ok_or_else(|| JsonataError::new("D0000", "regex captures must contain the full match"))
+}
+
+fn capture_groups(caps: &Captures<'_>) -> Rc<[Value]> {
+    (1..caps.len())
+        .map(|i| Value::String(caps.get(i).map_or("", |group| group.as_str()).into()))
+        .collect()
+}
+
+/// The published `$match` element and replacement callback argument use
+/// a code-point index and carry only match text and capture groups.
+fn published_match(text: &str, index: usize, groups: Rc<[Value]>) -> Value {
+    let mut obj = ObjectMap::default();
+    obj.insert("match".into(), Value::String(text.into()));
+    obj.insert("index".into(), Value::Number(index as f64));
+    obj.insert("groups".into(), Value::Array(groups));
     Value::Object(Rc::new(obj))
+}
+
+fn build_match_object(
+    s: &str,
+    caps: &Captures<'_>,
+    m: Match<'_>,
+    cursor: &mut CharCursor,
+) -> Value {
+    published_match(
+        m.as_str(),
+        cursor.char_index(s, m.start()),
+        capture_groups(caps),
+    )
 }
 
 /// `$match(str, pattern, limit?)`
@@ -244,24 +362,21 @@ pub fn fn_match(
         }
     };
 
-    // If the second argument is a function, use custom matcher protocol.
-    if let Value::Function(func) = &args[1] {
-        return match_with_custom_matcher(s, func, limit, env, arena);
+    let mut result = Vec::new();
+    if let Some(matcher) = custom_matcher(&args[1]) {
+        visit_custom_matches(s, matcher, limit, env, arena, |matched| {
+            result.push(published_match(matched.text, matched.index, matched.groups));
+            Ok(())
+        })?;
+        return Ok(match_sequence(result));
     }
 
     let re = compile_regex_arg(&args[1])?;
 
-    let mut result = Vec::new();
     let mut cursor = CharCursor::new();
-    for caps in re.captures_iter(s) {
-        if let Some(lim) = limit
-            && result.len() >= lim
-        {
-            break;
-        }
-        if let Some(m) = caps.get(0) {
-            result.push(build_match_object(s, &caps, &m, &mut cursor));
-        }
+    for caps in re.captures_iter(s).take(limit.unwrap_or(usize::MAX)) {
+        let m = whole_match(&caps)?;
+        result.push(build_match_object(s, &caps, m, &mut cursor));
     }
 
     Ok(match_sequence(result))
@@ -275,62 +390,174 @@ fn match_sequence(matches: Vec<Value>) -> Value {
     Value::Sequence(Box::new(crate::value::Sequence::with_items(matches)))
 }
 
-/// Custom matcher: call a function that returns `{match, start, end, groups,
-/// next}` objects.
-///
-/// Note the two distinct structures. The *matcher protocol* — what a user
-/// matcher function returns, and what `~> /regex/` yields — uses `start`
-/// (plus `end` and `next`); the *published* `$match` element is
-/// `{match, index, groups}`. `$match` therefore translates: the matcher's
-/// `start` becomes the result's `index`, and `end`/`next` are consumed
-/// here rather than published (jsntrs-eet).
-fn match_with_custom_matcher(
-    s: &str,
-    matcher_fn: &FunctionValue,
+fn custom_matcher(pattern: &Value) -> Option<&FunctionValue> {
+    match pattern {
+        Value::Function(func) if !matches!(func.unrooted(), FunctionValue::Regex(_)) => Some(func),
+        _ => None,
+    }
+}
+
+struct CustomMatch<'s> {
+    text: &'s str,
+    span: Range<usize>,
+    index: usize,
+    groups: Rc<[Value]>,
+}
+
+fn invalid_match(message: &str) -> JsonataError {
+    JsonataError::new("T1010", message)
+}
+
+fn match_offset(obj: &ObjectMap, field: &str, byte_len: usize) -> Option<usize> {
+    let n = obj.get(field)?.as_f64()?;
+    (n >= 0.0 && n <= byte_len as f64 && n.fract() == 0.0).then_some(n as usize)
+}
+
+fn parse_custom_match<'s>(
+    obj: &ObjectMap,
+    subject: &'s str,
+    cursor: &mut CharCursor,
+) -> JsonataResult<CustomMatch<'s>> {
+    let index = match_offset(obj, "start", subject.len())
+        .ok_or_else(|| invalid_match("matcher start must be a nonnegative integer offset"))?;
+    let end_index = match_offset(obj, "end", subject.len())
+        .ok_or_else(|| invalid_match("matcher end must be a nonnegative integer offset"))?;
+    let start = cursor
+        .byte_index(subject, index)
+        .ok_or_else(|| invalid_match("matcher start is out of order or outside the subject"))?;
+    let end = cursor
+        .byte_index(subject, end_index)
+        .ok_or_else(|| invalid_match("matcher end is out of order or outside the subject"))?;
+    let text = &subject[start..end];
+    if obj.get("match").and_then(Value::as_str) != Some(text) {
+        return Err(invalid_match(
+            "matcher text must equal the subject at its offsets",
+        ));
+    }
+    let groups = match obj.get("groups") {
+        None | Some(Value::Undefined) => Rc::from([]),
+        Some(Value::Array(groups)) if groups.iter().all(|group| group.as_str().is_some()) => {
+            Rc::clone(groups)
+        }
+        _ => return Err(invalid_match("matcher groups must be an array of strings")),
+    };
+    Ok(CustomMatch {
+        text,
+        span: start..end,
+        index,
+        groups,
+    })
+}
+
+/// A matcher receives the subject, then its result's `next` functions
+/// advance without arguments. Check the output before consumers slice UTF-8.
+fn visit_custom_matches<'s>(
+    subject: &'s str,
+    matcher: &FunctionValue,
     limit: Option<usize>,
     env: &Rc<Environment>,
     arena: &AstArena,
-) -> JsonataResult {
-    let mut result = Vec::new();
-
-    // Initial call: matcher_fn(str, 0)
-    let mut res = call_function(
-        matcher_fn,
-        &[Value::String(s.into()), Value::Number(0.0)],
+    mut visit: impl FnMut(CustomMatch<'s>) -> JsonataResult<()>,
+) -> JsonataResult<usize> {
+    let limit = limit.unwrap_or(usize::MAX);
+    if limit == 0 {
+        return Ok(0);
+    }
+    let mut next = call_function(
+        matcher,
+        &[Value::String(subject.into())],
         &Value::Undefined,
         env,
         arena,
     )?;
+    let mut count = 0;
+    let mut cursor = CharCursor::new();
+    let mut previous_empty = false;
 
-    while let Value::Object(obj) = &res {
-        let match_val = obj.get("match").cloned().unwrap_or(Value::Undefined);
-        let start_val = obj.get("start").cloned().unwrap_or(Value::Undefined);
-        let groups_val = obj
-            .get("groups")
-            .cloned()
-            .unwrap_or(Value::Array(Rc::from(vec![])));
-
-        let mut match_obj = crate::value::ObjectMap::default();
-        match_obj.insert("match".into(), match_val);
-        match_obj.insert("index".into(), start_val);
-        match_obj.insert("groups".into(), groups_val);
-        result.push(Value::Object(Rc::new(match_obj)));
-
-        if let Some(lim) = limit
-            && result.len() >= lim
-        {
+    while count < limit {
+        env.poll_cancelled(count)?;
+        let obj = match collapse_sequence(next) {
+            Value::Undefined => break,
+            Value::Object(obj) => obj,
+            _ => {
+                return Err(invalid_match(
+                    "matcher must return a match object or nothing",
+                ));
+            }
+        };
+        let previous_end = cursor.byte;
+        let found = parse_custom_match(&obj, subject, &mut cursor)?;
+        if previous_empty && found.span.end == previous_end {
+            return Err(invalid_match(
+                "matcher continuation must advance through the subject",
+            ));
+        }
+        previous_empty = found.span.is_empty();
+        visit(found)?;
+        count += 1;
+        if count == limit {
             break;
         }
-
-        // Get the next function and call it.
-        let next_fn = match obj.get("next") {
-            Some(Value::Function(f)) => f.clone(),
-            _ => break,
+        let continuation = match obj.get("next") {
+            None | Some(Value::Undefined) => break,
+            Some(Value::Function(func)) => func,
+            _ => return Err(invalid_match("matcher continuation must be a function")),
         };
-        res = call_function(&next_fn, &[], &Value::Undefined, env, arena)?;
+        next = call_function(continuation, &[], &Value::Undefined, env, arena)?;
     }
+    Ok(count)
+}
 
-    Ok(match_sequence(result))
+pub(super) fn contains_matcher(
+    subject: &str,
+    matcher: &FunctionValue,
+    env: &Rc<Environment>,
+    arena: &AstArena,
+) -> JsonataResult<bool> {
+    if let FunctionValue::Regex(matcher) = matcher.unrooted() {
+        return matcher
+            .compiled()
+            .map(|regex| regex.is_match(subject))
+            .map_err(|e| {
+                JsonataError::new("D3010", format!("$contains: invalid regex: {}", e.message))
+            });
+    }
+    visit_custom_matches(subject, matcher, Some(1), env, arena, |_| Ok(())).map(|count| count != 0)
+}
+
+pub(super) fn split_matcher(
+    subject: &str,
+    matcher: &FunctionValue,
+    limit: Option<usize>,
+    env: &Rc<Environment>,
+    arena: &AstArena,
+) -> JsonataResult<Vec<Value>> {
+    if let FunctionValue::Regex(matcher) = matcher.unrooted() {
+        let regex = matcher.compiled().map_err(|e| {
+            JsonataError::new("D3010", format!("$split: invalid regex: {}", e.message))
+        })?;
+        return Ok(regex
+            .split(subject)
+            .take(limit.unwrap_or(usize::MAX))
+            .map(|part| Value::String(part.into()))
+            .collect());
+    }
+    if limit == Some(0) {
+        return Ok(Vec::new());
+    }
+    let mut parts = Vec::new();
+    let mut previous_end = 0;
+    visit_custom_matches(subject, matcher, limit, env, arena, |matched| {
+        parts.push(Value::String(
+            subject[previous_end..matched.span.start].into(),
+        ));
+        previous_end = matched.span.end;
+        Ok(())
+    })?;
+    if limit != Some(parts.len()) {
+        parts.push(Value::String(subject[previous_end..].into()));
+    }
+    Ok(parts)
 }
 
 /// `$replace(str, pattern, replacement, limit?)`
@@ -398,19 +625,92 @@ pub fn fn_replace(
         ));
     }
 
+    if let Some(matcher) = custom_matcher(&args[1]) {
+        return replace_custom_matcher(&s, matcher, &args[2], limit, env, arena)
+            .map(|s| Value::String(s.into()));
+    }
+
     // Regex pattern.
     let re = compile_regex_arg(&args[1])?;
 
-    match &args[2] {
-        Value::String(replacement) => {
+    match replacement_arg(&args[2])? {
+        Replacement::Text(replacement) => {
             replace_regex_string(&s, &re, replacement, limit).map(|s| Value::String(s.into()))
         }
-        Value::Function(func) => {
+        Replacement::Callback(func) => {
             replace_with_fn(&s, &re, func, limit, env, arena).map(|s| Value::String(s.into()))
         }
+    }
+}
+
+enum Replacement<'a> {
+    Text(&'a str),
+    Callback(&'a FunctionValue),
+}
+
+fn replacement_arg(value: &Value) -> JsonataResult<Replacement<'_>> {
+    match value {
+        Value::String(text) => Ok(Replacement::Text(text)),
+        Value::Function(callback) => Ok(Replacement::Callback(callback)),
         _ => Err(JsonataError::new(
             "T0410",
             "$replace: argument 3 must be a string or function",
+        )),
+    }
+}
+
+fn replace_custom_matcher(
+    subject: &str,
+    matcher: &FunctionValue,
+    replacement: &Value,
+    limit: Option<usize>,
+    env: &Rc<Environment>,
+    arena: &AstArena,
+) -> JsonataResult<String> {
+    let replacement = replacement_arg(replacement)?;
+    if limit == Some(0) {
+        return Ok(subject.to_owned());
+    }
+    let mut result = String::new();
+    let mut previous_end = 0;
+    visit_custom_matches(subject, matcher, limit, env, arena, |matched| {
+        if matched.span.is_empty() {
+            return Err(empty_replacement_match());
+        }
+        result.push_str(&subject[previous_end..matched.span.start]);
+        match replacement {
+            Replacement::Text(template) => {
+                let groups: Vec<_> = matched.groups.iter().filter_map(Value::as_str).collect();
+                result.push_str(&expand_replacement(template, matched.text, &groups));
+            }
+            Replacement::Callback(callback) => {
+                let value = published_match(matched.text, matched.index, matched.groups);
+                result.push_str(&replacement_from_callback(callback, value, env, arena)?);
+            }
+        }
+        previous_end = matched.span.end;
+        Ok(())
+    })?;
+    result.push_str(&subject[previous_end..]);
+    Ok(result)
+}
+
+fn empty_replacement_match() -> JsonataError {
+    JsonataError::new("D1004", "$replace: the regex matched a zero-length string")
+}
+
+fn replacement_from_callback(
+    func: &FunctionValue,
+    matched: Value,
+    env: &Rc<Environment>,
+    arena: &AstArena,
+) -> JsonataResult<CompactString> {
+    let value = call_function(func, &[matched], &Value::Undefined, env, arena)?;
+    match collapse_sequence(value) {
+        Value::String(value) => Ok(value),
+        _ => Err(JsonataError::new(
+            "D3012",
+            "$replace: replacement function must return a string",
         )),
     }
 }
@@ -457,10 +757,7 @@ fn replace_regex_string(
             .get(0)
             .ok_or_else(|| JsonataError::new("D1004", "$replace: failed to get regex match"))?;
         if m.as_str().is_empty() {
-            return Err(JsonataError::new(
-                "D1004",
-                "$replace: the regex matched a zero-length string",
-            ));
+            return Err(empty_replacement_match());
         }
         result.push_str(&s[prev..m.start()]);
 
@@ -498,24 +795,12 @@ fn replace_with_fn(
             .get(0)
             .ok_or_else(|| JsonataError::new("D1004", "$replace: failed to get regex match"))?;
         if m.as_str().is_empty() {
-            return Err(JsonataError::new(
-                "D1004",
-                "$replace: the regex matched a zero-length string",
-            ));
+            return Err(empty_replacement_match());
         }
         result.push_str(&s[prev..m.start()]);
 
-        let match_obj = build_match_object(s, &caps, &m, &mut cursor);
-        let val = call_function(func, &[match_obj], &Value::Undefined, env, arena)?;
-        match val {
-            Value::String(sv) => result.push_str(&sv),
-            _ => {
-                return Err(JsonataError::new(
-                    "D3012",
-                    "$replace: replacement function must return a string",
-                ));
-            }
-        }
+        let match_obj = build_match_object(s, &caps, m, &mut cursor);
+        result.push_str(&replacement_from_callback(func, match_obj, env, arena)?);
 
         prev = m.end();
     }
@@ -607,7 +892,128 @@ mod tests {
         let mut env = Environment::new();
         crate::stdlib::register_all(&mut env);
         let env = Rc::new(env);
-        eval(&arena, root, &Value::Undefined, &env).expect("eval failed")
+        eval(&std::sync::Arc::new(arena), root, &Value::Undefined, &env).expect("eval failed")
+    }
+
+    #[test]
+    fn regex_literals_are_callable_and_continuations_keep_subject_offsets() {
+        let expression = r#"(
+            $matcher := /(😀)?b/i;
+            $first := $matcher("éb b😀B");
+            $second := $first.next();
+            $third := $second.next();
+            [
+                $type($matcher),
+                $first.match, $first.start, $first.end, $first.groups[0],
+                $second.match, $second.start, $second.end,
+                $third.match, $third.start, $third.end, $third.groups[0],
+                $first.next().start, $exists($third.next())
+            ]
+        )"#;
+        let actual = eval_expr(expression);
+        let expected = Value::from_json_str(
+            r#"["function", "b", 1, 2, "", "b", 3, 4, "😀B", 4, 6, "😀", 3, false]"#,
+        )
+        .unwrap();
+        assert!(actual.deep_equal(&expected), "got {actual:?}");
+    }
+
+    #[test]
+    fn regex_continuations_advance_through_empty_utf8_matches() {
+        let actual = eval_expr(
+            r#"(
+                $matcher := /b?/;
+                $first := $matcher("😀");
+                $last := $first.next();
+                [$first.start, $last.start, $last.end, $exists($last.next())]
+            )"#,
+        );
+        let expected = Value::from_json_str("[0, 1, 1, false]").unwrap();
+        assert!(actual.deep_equal(&expected), "got {actual:?}");
+    }
+
+    #[test]
+    fn regex_and_custom_matchers_agree_across_builtins() {
+        let matchers = [
+            "$matcher := /(b)/;",
+            r#"$matcher := function($subject)<s> {(
+                $at := function($rest, $offset) {(
+                    $prefix := $substringBefore($rest, "b");
+                    $start := $offset + $length($prefix);
+                    $end := $start + 1;
+                    $prefix != $rest ? {
+                        "match": "b", "start": $start, "end": $end, "groups": ["b"],
+                        "next": function() { $at($substringAfter($rest, "b"), $end) }
+                    }
+                )};
+                $at($subject, 0)
+            )};"#,
+            "$literal := /(b)/; $matcher := function($s) { $literal($s) };",
+        ];
+        for (call, json) in [
+            (r#"$contains("a😀bèb", $matcher)"#, "true"),
+            (r#"$contains("a😀è", $matcher)"#, "false"),
+            (r#"$split("a😀bèb", $matcher)"#, r#"["a😀", "è", ""]"#),
+            (r#"$split("a😀bèb", $matcher, 2)"#, r#"["a😀", "è"]"#),
+            (r#"$split("a😀bèb", $matcher, 0)"#, "[]"),
+            (r#"$match("a😀bèb", $matcher).index"#, "[2, 4]"),
+            (r#"$match("a😀bèb", $matcher, 1).groups[0]"#, r#""b""#),
+            (
+                r#"$replace("a😀bèb", $matcher, "«$0$1»")"#,
+                r#""a😀«bb»è«bb»""#,
+            ),
+            (r#"$replace("a😀bèb", $matcher, "X", 0)"#, r#""a😀bèb""#),
+            (
+                r#"$replace("a😀bèb", $matcher, function($m) { $string($m.index) & $m.groups[0] }, 1)"#,
+                r#""a😀2bèb""#,
+            ),
+        ] {
+            for definition in matchers {
+                let actual = eval_expr(&format!("({definition}{call})"));
+                let expected = Value::from_json_str(json).unwrap();
+                assert!(
+                    actual.deep_equal(&expected),
+                    "{definition} {call} returned {actual:?} instead of {expected:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn matcher_limits_stop_before_invoking_unused_continuations() {
+        let actual = eval_expr(
+            r#"(
+                $matcher := function($s) {
+                    {"match":"b", "start":1, "end":2, "groups":[],
+                     "next":function(){ $error("extra continuation") }}
+                };
+                [
+                    $contains("ab", $matcher),
+                    $split("ab", $matcher, 1)[0],
+                    $match("ab", $matcher, 1).match,
+                    $replace("ab", $matcher, "X", 1)
+                ]
+            )"#,
+        );
+        let expected = Value::from_json_str(r#"[true, "a", "b", "aX"]"#).unwrap();
+        assert!(actual.deep_equal(&expected), "got {actual:?}");
+    }
+
+    #[test]
+    fn malformed_matcher_offsets_return_errors_before_utf8_slicing() {
+        let subject = "😀";
+        for (start, end) in [(-1.0, 1.0), (0.5, 1.0), (0.0, 4.0), (1.0, 0.0)] {
+            let source = format!(
+                r#"$replace("{subject}", function($s) {{
+                    {{"match": "{subject}", "start": {start}, "end": {end}, "groups": []}}
+                }}, "x")"#
+            );
+            let error = crate::Expression::compile(&source)
+                .unwrap()
+                .evaluate("{}")
+                .unwrap_err();
+            assert_eq!(error.code, "T1010", "{source}");
+        }
     }
 
     #[test]
@@ -679,6 +1085,17 @@ mod tests {
         assert!(literal.is_match("a.b"));
     }
 
+    #[cfg(all(feature = "regex", feature = "regex-lite"))]
+    #[test]
+    fn combined_features_keep_unicode_matching_and_literal_escaping() {
+        let unicode = compile_regex(r"\p{Letter}+", "").unwrap();
+        assert!(unicode.is_match("é"));
+
+        let text = r"é🌍\.+*?()|[]{}^$#&-~";
+        let literal = compile_regex_arg(&Value::String(text.into())).unwrap();
+        assert_eq!(literal.find(text).unwrap().as_str(), text);
+    }
+
     #[test]
     fn cache_clears_when_full_without_dropping_correctness() {
         for i in 0..(2 * REGEX_CACHE_CAP + 10) {
@@ -722,8 +1139,22 @@ mod tests {
         let mut env = Environment::new();
         crate::stdlib::register_all(&mut env);
         let env = Rc::new(env);
-        let err = eval(&arena, root, &Value::Undefined, &env).unwrap_err();
+        let err = eval(&std::sync::Arc::new(arena), root, &Value::Undefined, &env).unwrap_err();
         assert_eq!(err.code, "T0410");
+    }
+
+    #[test]
+    fn zero_match_limit_applies_to_regex_and_custom_matchers() {
+        let regex_count = eval_expr(r#"$count($match("ab", /ab/, 0))"#);
+        let custom_count = eval_expr(
+            r#"$count($match("ab", function($s) { {"match": "ab", "start": 0, "end": 2, "groups": []} }, 0))"#,
+        );
+        assert_eq!(custom_count, regex_count);
+        assert_eq!(custom_count, Value::Number(0.0));
+        assert_eq!(
+            eval_expr(r#"$count($match("ab", function($s) { $error("unused matcher") }, 0))"#),
+            Value::Number(0.0)
+        );
     }
 
     /// $replace supports $N group references (JSONata documentation

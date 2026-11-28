@@ -32,7 +32,7 @@ fi
 
 # ── Build ────────────────────────────────────────────────────────────────────
 echo "=== Building ==="
-(cd "$ROOT" && cargo build --release -p jsntrs --features bench-bin --bin jsntrs-bench) 2>&1 | tail -1
+(cd "$ROOT" && cargo build --release -p jsntrs --features bench-bin,mimalloc-alloc --bin jsntrs-bench) 2>&1 | tail -1
 (cd "$ROOT" && cargo build -p jsntrs --features dhat-heap --bin jsntrs-dhat --profile profiling) 2>&1 | tail -1
 [[ -x "$RS_BIN" ]]   || { echo "error: $RS_BIN missing after build" >&2; exit 1; }
 [[ -x "$DHAT_BIN" ]] || { echo "error: $DHAT_BIN missing after build" >&2; exit 1; }

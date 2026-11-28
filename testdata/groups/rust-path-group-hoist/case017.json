@@ -1,0 +1,17 @@
+{
+    "expr": "($v := \"outer\"; $i := 42; a.b@$v#$i{\"k\": $v.c}.{\"k\": k, \"v\": $v, \"i\": $i})",
+    "data": {
+        "a": {
+            "b": {
+                "c": 7
+            }
+        }
+    },
+    "bindings": {},
+    "result": {
+        "k": 7,
+        "v": "outer",
+        "i": 42
+    },
+    "comment": "The Reduce stage ends the current path, and the following dot starts a new path from the group object. https://docs.jsonata.org/processing#jsonata-path-processing"
+}

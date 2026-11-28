@@ -4,6 +4,7 @@
 //! dispatch, with left-associative chains flattened iteratively.
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::error::{JsonataError, JsonataResult};
 use crate::parser::{AstArena, BinaryOp, Expr, NodeId};
@@ -21,7 +22,7 @@ use super::{
 // Large dispatch function for all binary operator types.
 // Flattens left-associative chains iteratively to avoid deep recursion.
 pub(super) fn eval_binary(
-    arena: &AstArena,
+    arena: &Arc<AstArena>,
     node: NodeId,
     input: &Value,
     env: &Rc<Environment>,
@@ -60,7 +61,7 @@ pub(super) fn eval_binary(
 /// Turns `a & b & c & d` (left-recursive tree) into a linear sequence of evals
 /// with a single String allocation.
 fn eval_concat_chain(
-    arena: &AstArena,
+    arena: &Arc<AstArena>,
     node: NodeId,
     input: &Value,
     env: &Rc<Environment>,
@@ -129,7 +130,7 @@ fn with_op_token<T>(op: BinaryOp, result: JsonataResult<T>) -> JsonataResult<T> 
 /// `and`/`or`, whose right operand is evaluated lazily *and* inside the
 /// reference's token-stamping `try` — see [`with_op_token`].
 fn eval_boolean_op(
-    arena: &AstArena,
+    arena: &Arc<AstArena>,
     op: BinaryOp,
     left: &Value,
     rhs: NodeId,
@@ -151,7 +152,7 @@ fn eval_boolean_op(
 /// `eval_binary` returns to `eval_subscript_binary` before reaching here, so
 /// no subscript ever arrives (jsntrs-7mc.4). One call site; removable.
 fn apply_binary_op(
-    arena: &AstArena,
+    arena: &Arc<AstArena>,
     op: BinaryOp,
     left: Value,
     rhs: NodeId,
@@ -378,10 +379,8 @@ fn apply_range(left: &Value, right: &Value) -> JsonataResult {
     Ok(Value::Array(Rc::from(arr)))
 }
 
-/// [`mark_keep_singleton`] followed immediately by the collapse, for the one
-/// position whose result is user-visible on the spot and can never hold a
-/// sequence: a group-by pair's value, which is inserted straight into the
-/// output object.
+/// Apply [`mark_keep_singleton`](super::mark_keep_singleton) and collapse the
+/// sequence before inserting a group-by pair's value into the output object.
 ///
 /// A pair value that selected nothing stays nothing, so the caller drops the
 /// pair — the language documentation makes that the rule for *every* empty
@@ -412,6 +411,7 @@ pub(super) fn has_keep_array(arena: &AstArena, node: NodeId) -> bool {
             | Expr::Function { keep_array, .. }
             | Expr::Sort { keep_array, .. }
             | Expr::Unary { keep_array, .. }
+            | Expr::Template { keep_array, .. }
                 if *keep_array =>
             {
                 return true;

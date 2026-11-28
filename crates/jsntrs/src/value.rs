@@ -1,4 +1,4 @@
-//! [`Value`]: the runtime JSON value, held to 32 bytes.
+//! [`Value`]: the runtime value for JSONata evaluation.
 //!
 //! Submodules cover the two things that are not the enum itself: `format`
 //! (ECMAScript number rendering) and `sequence` (the internal-only
@@ -19,9 +19,7 @@ use serde_json::Number;
 use crate::error::{JsonataError, JsonataResult};
 
 /// Object map used in Value::Object. Uses IndexMap to preserve insertion
-/// order (JSONata behavioral invariant INV-KEY-ORDER). CompactString keys
-/// inline ≤24 bytes — covers all common JSON field names with zero heap
-/// allocation.
+/// order (INV-KEY-ORDER). Short `CompactString` keys fit inline.
 /// foldhash instead of SipHash: key lookup dominates path evaluation on
 /// long field names (~16ns → ~11ns per get), and insertion order — the
 /// only order JSONata semantics depend on — is hasher-independent.
@@ -60,22 +58,18 @@ impl std::fmt::Display for CompareOp {
 
 /// Core value type for JSONata evaluation.
 ///
-/// Heap-allocated variants (String, Array, Object) are wrapped in `Rc` for
-/// O(1) clone via reference counting. This eliminates the deep-copy overhead
-/// that dominated the profile (62% of CPU was malloc/free/clone/drop).
+/// Cloning an array or object shares its storage through `Rc`.
+/// Strings use `CompactString`, which stores short strings inline.
 ///
-/// `Value` is deliberately **`!Send`**: `Rc` (not `Arc`) keeps clone and
-/// drop free of atomic operations, and keeps the enum at 32 bytes —
-/// both measured as load-bearing for evaluation throughput. Share a compiled
+/// `Value` stays on the thread that owns it. Share a compiled
 /// [`Expression`](crate::Expression) across threads (it is `Send + Sync`)
 /// and let each thread parse or build its own input `Value`.
 ///
-/// Mutation requires `Rc::make_mut()` for copy-on-write semantics.
+/// Use `Rc::make_mut` to modify a shared array or object.
 /// `Undefined` and `Null` are distinct enum variants preserving JSONata semantics.
 ///
-/// The enum is `#[non_exhaustive]`: the hidden variants are internal to the
-/// evaluator and never escape the public API, so user matches need a
-/// wildcard arm only for forward compatibility.
+/// An expression can return a function. Use [`Value::is_function`] to recognize it.
+/// Matches on this non-exhaustive enum require a wildcard arm.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum Value {
@@ -87,7 +81,7 @@ pub enum Value {
     Bool(bool),
     /// Number. JSONata numbers are IEEE-754 doubles.
     Number(f64),
-    /// String, stored inline when 24 bytes or shorter.
+    /// String with inline storage for short text.
     String(CompactString),
     /// Array, shared by reference count.
     Array(Rc<[Value]>),
@@ -468,11 +462,11 @@ impl Value {
     /// Strings append verbatim (unquoted), booleans as `true`/`false`,
     /// numbers via `format_float`; undefined and functions append nothing;
     /// objects and arrays append their compact JSON with every non-integral
-    /// member g15-cast (see [`Value::string_cast`]).
+    /// member rounded to 15 significant digits.
     ///
     /// # Errors
     /// Returns `D3001` for a bare non-finite number and `D1001` for a
-    /// composite value containing one — see [`Value::non_finite_guard`].
+    /// composite value containing one.
     pub fn stringify_into(&self, buf: &mut String) -> JsonataResult<()> {
         match self {
             Value::Undefined | Value::Function(_) | Value::TailCall(_) => Ok(()),
@@ -506,14 +500,12 @@ impl Value {
 
     /// The `$string` cast of this value.
     ///
-    /// Containers go through [`Value::string_cast`] first — both branches,
-    /// compact and prettified — so a non-integral member serializes with the
-    /// 15 significant digits jsonata-js's replacer leaves it, while the
-    /// writers themselves stay the exact round-tripping JSON layer.
+    /// Both compact and pretty output round non-integral numbers inside
+    /// arrays and objects to 15 significant digits.
     ///
     /// # Errors
     /// Returns `D3001` for a bare non-finite number and `D1001` for a
-    /// composite value containing one — see [`Value::non_finite_guard`].
+    /// composite value containing one.
     pub fn stringify(&self, prettify: bool) -> JsonataResult<String> {
         match self {
             Value::Undefined => Ok(String::new()),
@@ -1357,9 +1349,6 @@ mod tests {
     #[test]
     fn value_size_is_compact() {
         let size = std::mem::size_of::<Value>();
-        // CompactString is 24 bytes inline, so Value is 32 bytes
-        // (discriminant + 24-byte String variant + alignment).
-        // Tradeoff: 2x size vs eliminating 90%+ of string heap allocs.
         assert!(size <= 32, "Value should be ≤32 bytes, got {size}");
     }
 

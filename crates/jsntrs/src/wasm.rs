@@ -12,7 +12,6 @@ use std::collections::{HashMap, VecDeque};
 use wasm_bindgen::prelude::*;
 
 use crate::expression::Expression;
-use crate::value::Value;
 
 /// Maximum number of compiled expressions kept in the source-string cache.
 ///
@@ -81,6 +80,9 @@ impl ExprCache {
 
 /// Compile and evaluate a JSONata expression against JSON data.
 /// Returns the result as a JSON string, or empty string for undefined.
+///
+/// # Errors
+/// Throws if the expression or JSON input is invalid, or evaluation fails.
 #[wasm_bindgen(js_name = jsntrsEval)]
 pub fn eval(expr: &str, json_data: &str) -> Result<String, JsError> {
     // Check cache first
@@ -104,6 +106,9 @@ pub fn eval(expr: &str, json_data: &str) -> Result<String, JsError> {
 }
 
 /// Compile a JSONata expression and return a numeric handle.
+///
+/// # Errors
+/// Throws if the expression cannot be compiled.
 #[wasm_bindgen(js_name = jsntrsCompile)]
 pub fn compile(expr: &str) -> Result<u32, JsError> {
     let compiled = Expression::compile(expr).map_err(|e| JsError::new(&e.to_string()))?;
@@ -129,6 +134,9 @@ pub fn compile(expr: &str) -> Result<u32, JsError> {
 }
 
 /// Evaluate a previously compiled expression (by handle) against JSON data.
+///
+/// # Errors
+/// Throws if the handle is unknown, the JSON input is invalid, or evaluation fails.
 #[wasm_bindgen(js_name = jsntrsEvalHandle)]
 pub fn eval_handle(handle: u32, json_data: &str) -> Result<String, JsError> {
     COMPILED.with(|cache| {
@@ -149,25 +157,28 @@ pub fn release_handle(handle: u32) {
 }
 
 /// Format a JSONata expression with consistent indentation and line breaks.
+///
+/// # Errors
+/// Throws if the expression cannot be parsed or represented as formatted JSONata.
 #[wasm_bindgen(js_name = jsntrsFormat)]
 pub fn format(expr: &str) -> Result<String, JsError> {
     crate::formatter::format(expr).map_err(|e| JsError::new(&e.to_string()))
 }
 
 /// Tokenize a JSONata expression for syntax highlighting.
-/// Returns JSON: `[[start, end, "type"], ...]`
+/// Returns `[[start, end, "type"], ...]` with UTF-8 byte offsets.
+///
+/// # Errors
+/// Throws if the expression cannot be parsed or processed.
 #[wasm_bindgen(js_name = jsntrsHighlight)]
 pub fn highlight(expr: &str) -> Result<String, JsError> {
     crate::highlight::highlight(expr).map_err(|e| JsError::new(&e.to_string()))
 }
 
 fn eval_expression(expr: &Expression, json_data: &str) -> Result<String, JsError> {
-    let result = if json_data.is_empty() || json_data == "null" {
-        expr.evaluate_value(&Value::Undefined)
-    } else {
-        expr.evaluate(json_data)
-    }
-    .map_err(|e| JsError::new(&e.to_string()))?;
+    let result = expr
+        .evaluate(json_data)
+        .map_err(|e| JsError::new(&e.to_string()))?;
 
     if result.is_undefined() {
         return Ok(String::new());

@@ -11,9 +11,8 @@ rests on:
   suite (`../../oracles/qt3/format-number.jsonl`, cite the case id). The
   citation is in the field; check it rather than trusting the answer. A few
   cases here (026, 041, 042) cite `numberformat320`, which lives in
-  `../../oracles/qt3/format-number-excluded.jsonl` rather than in the runnable
-  file — the expectation it carries is sound, it is simply not one of the cases
-  the extractor emits.
+  `../../oracles/qt3/format-number-excluded.jsonl` because it combines three
+  calls. The conformance harness reads the fixtures in this group.
 * **`divergence`** — jsonata-js answers differently and jsntrs declines to
   follow, with the F&O rule that says why. Wave 6 found these; wave 8 left
   them alone.
@@ -31,14 +30,12 @@ decimal-separator is also `"."`, and F&O §4.7.1 forbids that outright:
 > properties are decimal-separator, grouping-separator, exponent-separator,
 > percent, per-mille, digit, and pattern-separator.
 
-XSLT and XQuery reject such a decimal format before evaluation ever starts
-(`XQST0098`; W3C QT3 `numberformat901err` is the same collision between
-decimal-separator and grouping-separator). JSONata has no static context to
-reject it in, no error code for it, and no documented behaviour — so what
-`$formatNumber` should do with a picture whose decimal-separator and
-exponent-separator are the same character is an open question, not a settled
-one. See `../rust-format-number-options/README.md`, which is the same question
-in its general form.
+XQuery raises `XQST0098` for a collision in a decimal format declaration.
+W3C QT3's `numberformat901err` exercises a collision between the decimal
+and grouping separators. JSONata supplies decimal format options at
+runtime. How `$formatNumber` handles collisions remains an open question.
+See [XQuery decimal formats](https://www.w3.org/TR/xquery-31/#id-decimal-format-decl)
+and [the JSONata options cases](../rust-format-number-options/README.md).
 
 ## The rounding cases
 

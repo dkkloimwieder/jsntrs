@@ -1,0 +1,82 @@
+[
+  {
+    "expr": "«Hello {first} {last}»",
+    "data": {"first": "Ada", "last": "Lovelace"},
+    "result": "Hello Ada Lovelace"
+  },
+  {
+    "expr": "<<{}{}>>",
+    "result": ""
+  },
+  {
+    "expr": "«{missing}|{null}|{false}|{0}|{$uppercase}»",
+    "data": {},
+    "result": "|null|false|0|"
+  },
+  {
+    "expr": "«{[3, 1]} { {\"b\": 2, \"a\": 1} }»",
+    "result": "[3,1] {\"b\":2,\"a\":1}"
+  },
+  {
+    "expr": "<<a «literal» {«{2 * 3}: {<<inner>>}»} b>>",
+    "result": "a «literal» 6: inner b"
+  },
+  {
+    "expr": "«<<literal>> {1 < 2 and 5 > 3}»",
+    "result": "<<literal>> true"
+  },
+  {
+    "expr": "<<<li>{name}</li\\>>>",
+    "data": {"name": "A"},
+    "result": "<li>A</li>"
+  },
+  {
+    "expr": "«\\{literal\\} \\«x\\» \\<y\\> \\u03A9\\n»",
+    "result": "{literal} «x» <y> Ω\n"
+  },
+  {
+    "expr": "«{($n := 4; $n * $n)}:{$uppercase('ok')}»",
+    "result": "16:OK"
+  },
+  {
+    "expr": "items.(<<{label}={value}>>)",
+    "data": {"items": [{"label": "x", "value": 1}, {"label": "y", "value": 2}]},
+    "result": ["x=1", "y=2"]
+  },
+  {
+    "expr": "($key := «{name}-key»; {$key: value})",
+    "data": {"name": "item", "value": 9},
+    "result": {"item-key": 9}
+  },
+  {
+    "expr": "«{ $contains('}', /\\}/) /* a closing brace: } */ }/{$length(\"}\")}»",
+    "result": "true/1"
+  },
+  {
+    "expr": "«{1 / 2}/{1}» & <<!>>",
+    "result": "0.5/1!"
+  },
+  {
+    "expr": "($label := function($x) { <<{prefix} {$x}>> }; $label(7))",
+    "data": {"prefix": "ID"},
+    "result": "ID 7"
+  },
+  {
+    "expr": "items#$i.(«{$i}:{label}»)",
+    "data": {"items": [{"label": "a"}, {"label": "b"}]},
+    "result": ["0:a", "1:b"]
+  },
+  {
+    "expr": "items.label.(«{%.id}:{$}»)",
+    "data": {"items": [{"id": 1, "label": "x"}, {"id": 2, "label": "y"}]},
+    "result": ["1:x", "2:y"]
+  },
+  {
+    "expr": "<<π: {1 / 0}>>",
+    "code": "D3001"
+  },
+  {
+    "expr": "<<{1+1}>> = '2' and 0 < 1",
+    "result": true
+  }
+]

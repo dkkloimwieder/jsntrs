@@ -14,17 +14,19 @@ The four rules that catch people out, in short (CLAUDE.md gives the reasoning):
   builtins) → ECMAScript (number to string) → `docs/spec.md`, which is a
   distillation of the Go implementation and therefore not independent
   authority. `docs/sequence-and-keep-array.md` outranks `docs/spec.md`.
-- **The docs publish no error-code page.** Only six codes appear in them at
-  all, and only S0217 as a language rule. Read `docs/behaviors.md` §2.0 before
-  calling any code specified. Error *tokens* are not part of the contract.
+- **Check error codes against the relevant documentation version.**
+  Read `docs/behaviors.md` §2.0 before calling a code specified. JSONata
+  2.3.0 documents D1014 for certain transform locations. The conformance
+  suite reports differences in error tokens separately.
 - **Editing an inherited `testdata/` case needs a `divergence` note** in the
   case giving the reason and the citation. Groups named `rust-*` were written
   here and were never upstream.
 - **Four gates, every commit**, from the workspace root: `cargo test
   --workspace` (conformance is strict — zero failures, zero skips, exact case
-  count), `cargo clippy --workspace --release --all-targets` (budget: zero
-  warnings), `cargo fmt --all --check`, and bump `EXPECTED_CASE_TOTAL` by
-  exactly the number of cases you add.
+  count), `cargo clippy --locked --workspace --release --all-targets
+  -- -D warnings` and again with `--all-features`,
+  `cargo fmt --all --check`, and bump `EXPECTED_CASE_TOTAL` by exactly
+  the number of cases you add.
 
 This project uses **bd** (beads) for issue tracking. Run `bd prime` for full workflow context.
 

@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use crate::error::JsonataResult;
+use crate::evaluator::closure_scopes;
 use crate::evaluator::{Environment, FunctionValue};
 use crate::fast_path::{self, FastPath};
 use crate::parser::{AstArena, NodeId, Parser, process_ast};
@@ -17,7 +18,7 @@ use crate::value::Value;
 /// A user-defined function that extends the standard JSONata library.
 ///
 /// Receives evaluated arguments and the current context value (focus).
-/// Must be `Send + Sync` for use with thread-safe `Expression` and `StreamEvaluator`.
+/// The callback must be `Send + Sync`. Each evaluation supplies its own values.
 ///
 /// Function names are registered without the leading `$` — users call them as
 /// `$functionName()` in expressions.
@@ -31,16 +32,23 @@ pub type CustomFunc = Arc<dyn Fn(&[Value], &Value) -> JsonataResult + Send + Syn
 pub fn new_custom_env(custom_funcs: &[(String, CustomFunc)]) -> Rc<Environment> {
     let mut env = Environment::new();
     crate::stdlib::register_all(&mut env);
+    bind_custom_functions(&env, custom_funcs);
+    Rc::new(env)
+}
+
+pub(crate) fn bind_custom_functions(env: &Environment, custom_funcs: &[(String, CustomFunc)]) {
     for (name, func) in custom_funcs {
         let arc_fn = Arc::clone(func);
-        let builtin: Rc<crate::evaluator::BuiltinFn> =
-            Rc::new(move |args: &[Value], focus: &Value| arc_fn(args, focus));
+        let builtin: Rc<crate::evaluator::BuiltinFn> = Rc::new(move |args, focus| {
+            let args: Vec<_> = args.iter().cloned().map(closure_scopes::root).collect();
+            let focus = closure_scopes::root(focus.clone());
+            arc_fn(&args, &focus).map(|value| closure_scopes::unroot(&value).unwrap_or(value))
+        });
         env.bind(
             name.clone(),
             Value::Function(Box::new(FunctionValue::Builtin(builtin))),
         );
     }
-    Rc::new(env)
 }
 
 /// A compiled JSONata expression, ready for evaluation.
@@ -50,7 +58,7 @@ pub fn new_custom_env(custom_funcs: &[(String, CustomFunc)]) -> Rc<Environment> 
 ///
 /// `Expression` is `Send + Sync`: the AST is wrapped in `Arc` so the same
 /// compiled expression can be shared across threads. Per-evaluation state
-/// (`Environment`, `Value`) is created on the calling thread and never escapes.
+/// and returned values stay on the calling thread.
 ///
 /// Cloning is cheap: the AST is shared via `Arc`, so a clone copies only the
 /// fast-path metadata and the source string, never the parsed tree.
@@ -90,9 +98,10 @@ impl Expression {
 
     /// Evaluate this expression against a JSON string.
     ///
-    /// Automatically selects the fastest evaluation path:
-    /// - Pure dotted paths (`a.b.c`) use simd-json's tape — no Value tree built
-    /// - All other expressions parse to Value, then use the full evaluator
+    /// Simple dotted paths can read simd-json's tape directly. Otherwise,
+    /// this method parses a [`Value`] and calls [`Self::evaluate_value`].
+    /// An empty string or the exact text `null` represents absent input.
+    /// Pass [`Value::Null`] to [`Self::evaluate_value`] to evaluate a JSON null.
     ///
     /// This is the primary API. Use [`Self::evaluate_value`] if you already have a
     /// parsed `Value` (e.g., shared across multiple expression evaluations).
@@ -122,17 +131,8 @@ impl Expression {
     /// # Errors
     /// Returns JSONata evaluation errors.
     pub fn evaluate_value(&self, input: &Value) -> JsonataResult {
-        if let Some(result) = fast_path::eval_fast(&self.fast_path, input) {
-            return Ok(result);
-        }
-
-        let env = Rc::new(Environment::new_eval_child(crate::stdlib::cached_root_env()));
-        if !input.is_undefined() {
-            env.bind("$", input.clone());
-        }
-        let result = crate::evaluator::eval(&self.arena, self.root, input, &env);
-        env.teardown_cycles();
-        result
+        self.evaluate_in_environment(input, None)
+            .map(|(value, _)| value)
     }
 
     /// Evaluate against raw bytes. Equivalent to [`Self::evaluate`] but takes `&[u8]`.
@@ -163,8 +163,7 @@ impl Expression {
     /// on every call.
     ///
     /// A custom function may shadow a builtin: expressions whose fast path
-    /// resolves a `$name` take the general path here so the override wins
-    /// (see [`fast_path::eval_fast_with_bindings`]).
+    /// resolves a `$name` take the general path here so the override wins.
     ///
     /// # Errors
     /// Returns JSONata evaluation errors.
@@ -177,22 +176,14 @@ impl Expression {
         if let Some(result) = fast_path::eval_fast_with_bindings(&self.fast_path, &input) {
             return Ok(result);
         }
-        let env = Rc::new(Environment::new_eval_child(crate::stdlib::cached_root_env()));
-        for (name, func) in custom_funcs {
-            let arc_fn = Arc::clone(func);
-            let builtin: Rc<crate::evaluator::BuiltinFn> =
-                Rc::new(move |args: &[Value], focus: &Value| arc_fn(args, focus));
-            env.bind(
-                name.clone(),
-                Value::Function(Box::new(FunctionValue::Builtin(builtin))),
-            );
-        }
+        let env = Rc::new(Environment::new_eval_child(
+            &crate::stdlib::cached_root_env(),
+        ));
+        bind_custom_functions(&env, custom_funcs);
         if !input.is_undefined() {
             env.bind("$", input.clone());
         }
-        let result = crate::evaluator::eval(&self.arena, self.root, &input, &env);
-        env.teardown_cycles();
-        result
+        self.eval_in_scope(&input, &env)
     }
 
     /// Evaluate with extra variable bindings.
@@ -202,8 +193,7 @@ impl Expression {
     /// the leading `$`.
     ///
     /// A variable may shadow a builtin (`$sum`, …), so expressions whose
-    /// fast path resolves a `$name` take the general path here
-    /// (see [`fast_path::eval_fast_with_bindings`]).
+    /// fast path resolves a `$name` take the general path here.
     ///
     /// # Errors
     /// Returns JSONata evaluation errors.
@@ -212,16 +202,16 @@ impl Expression {
         if let Some(result) = fast_path::eval_fast_with_bindings(&self.fast_path, &input) {
             return Ok(result);
         }
-        let env = Rc::new(Environment::new_eval_child(crate::stdlib::cached_root_env()));
+        let env = Rc::new(Environment::new_eval_child(
+            &crate::stdlib::cached_root_env(),
+        ));
         if !input.is_undefined() {
             env.bind("$", input.clone());
         }
         for (name, value) in vars {
             env.bind(name.clone(), value.clone());
         }
-        let result = crate::evaluator::eval(&self.arena, self.root, &input, &env);
-        env.teardown_cycles();
-        result
+        self.eval_in_scope(&input, &env)
     }
 
     /// Evaluate with a cancellation token.
@@ -241,15 +231,13 @@ impl Expression {
         if let Some(result) = fast_path::eval_fast(&self.fast_path, &input) {
             return Ok(result);
         }
-        let mut env = Environment::new_eval_child(crate::stdlib::cached_root_env());
+        let mut env = Environment::new_eval_child(&crate::stdlib::cached_root_env());
         env.set_cancel(cancel);
         if !input.is_undefined() {
             env.bind("$", input.clone());
         }
         let env = Rc::new(env);
-        let result = crate::evaluator::eval(&self.arena, self.root, &input, &env);
-        env.teardown_cycles();
-        result
+        self.eval_in_scope(&input, &env)
     }
 
     /// Evaluate with a pre-configured environment.
@@ -258,22 +246,41 @@ impl Expression {
     /// resolves to the current input and the shared `env` is never mutated.
     ///
     /// The environment may bind anything over a builtin name, so expressions
-    /// whose fast path resolves a `$name` take the general path here
-    /// (see [`fast_path::eval_fast_with_bindings`]).
+    /// whose fast path resolves a `$name` take the general path here.
     ///
     /// # Errors
     /// Returns JSONata evaluation errors.
     pub fn evaluate_with_env(&self, input: &Value, env: &Rc<Environment>) -> JsonataResult {
-        if let Some(result) = fast_path::eval_fast_with_bindings(&self.fast_path, input) {
-            return Ok(result);
+        self.evaluate_in_environment(input, Some(env))
+            .map(|(value, _)| value)
+    }
+
+    /// The flag tells the stream metrics hook whether the top-level fast path returned the value.
+    pub(crate) fn evaluate_in_environment(
+        &self,
+        input: &Value,
+        parent: Option<&Environment>,
+    ) -> JsonataResult<(Value, bool)> {
+        let fast = match parent {
+            Some(_) => fast_path::eval_fast_with_bindings(&self.fast_path, input),
+            None => fast_path::eval_fast(&self.fast_path, input),
+        };
+        if let Some(value) = fast {
+            return Ok((value, true));
         }
-        let eval_env = Rc::new(Environment::new_child(Rc::clone(env)));
+        let eval_env = Rc::new(parent.map_or_else(
+            || Environment::new_eval_child(&crate::stdlib::cached_root_env()),
+            Environment::new_eval_child,
+        ));
         if !input.is_undefined() {
             eval_env.bind("$", input.clone());
         }
-        let result = crate::evaluator::eval(&self.arena, self.root, input, &eval_env);
-        eval_env.teardown_cycles();
-        result
+        self.eval_in_scope(input, &eval_env)
+            .map(|value| (value, false))
+    }
+
+    fn eval_in_scope(&self, input: &Value, env: &Rc<Environment>) -> JsonataResult {
+        crate::evaluator::eval(&self.arena, self.root, input, env)
     }
 
     /// Empty input and the literal `null` document mean *no input*:
@@ -295,7 +302,7 @@ impl Expression {
         &self.fast_path
     }
 
-    /// Returns true if this expression uses a fast path.
+    /// Returns true if compilation found a fast path. Evaluation can still fall back.
     pub fn is_fast_path(&self) -> bool {
         !matches!(self.fast_path, FastPath::None)
     }
@@ -339,10 +346,25 @@ impl std::fmt::Debug for Expression {
 mod tests {
     use super::*;
 
-    /// The thread-cached stdlib root must be untouched by evaluations:
-    /// top-level `:=` binds land on the per-eval child, sequential lambda
-    /// evaluations (whose teardown clears eval-scope closure envs) leave
-    /// the stdlib intact, and `$$` still resolves per evaluation.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn time_is_shared_with_eval_and_restored_after_a_host_callback() {
+        let millis = Expression::compile("$millis()").unwrap();
+        let later: CustomFunc = Arc::new(move |_, _| {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            millis.evaluate("{}")
+        });
+        let expr = Expression::compile(
+            "($start := $millis(); $inner := $later(); \
+             [$start = $toMillis($now()), $start = $eval('$millis()'), $start != $inner])",
+        )
+        .unwrap();
+        let env = new_custom_env(&[("later".into(), later)]);
+        let result = expr.evaluate_with_env(&Value::Undefined, &env).unwrap();
+        assert_eq!(result.to_json(), serde_json::json!([true, true, true]));
+    }
+
+    /// Top-level bindings and root input belong to the current evaluation.
     #[test]
     fn cached_root_is_isolated_across_evaluations() {
         let bind = Expression::compile("$x := 42").unwrap();
@@ -362,13 +384,13 @@ mod tests {
         assert_eq!(
             lambda.evaluate("{}").unwrap().as_f64(),
             Some(42.0),
-            "second lambda evaluation works after the first teardown"
+            "lambda evaluation works across repeated calls"
         );
         let stdlib = Expression::compile("$sum([40, 2])").unwrap();
         assert_eq!(
             stdlib.evaluate("{}").unwrap().as_f64(),
             Some(42.0),
-            "stdlib survives closure-env teardown"
+            "stdlib remains available after a recursive binding"
         );
 
         let root = Expression::compile("$$.x").unwrap();
@@ -706,9 +728,8 @@ mod tests {
         assert_send_sync::<CustomFunc>();
     }
 
-    /// A lambda bound into its own scope forms an Rc cycle; the API
-    /// boundary must break it or every evaluation leaks its env chain —
-    /// including the bound input (gnata-0mb.7: 200k evals leaked 2.5 GB).
+    /// A recursive binding must release its captured input when the
+    /// function stops being reachable.
     #[test]
     fn recursive_lambda_does_not_leak_the_input() {
         let expr = Expression::compile("($f := function($n){$n < 2 ? 1 : $n * $f($n - 1)}; $f(5))")
@@ -723,6 +744,213 @@ mod tests {
             Rc::strong_count(obj),
             base,
             "evaluation leaked the env chain holding the input"
+        );
+    }
+
+    #[test]
+    fn retained_callables_keep_captures_and_release_them_on_drop() {
+        for (source, call, expected) in [
+            (
+                "($offset := 2; {'fn': [function($n){$offset + $n}]})",
+                "$saved.fn[0](40)",
+                "42",
+            ),
+            (
+                "($sum_to := function($n,$total){$n = 0 ? $total : $sum_to($n - 1,$total + 1)}; $sum_to)",
+                "$saved(2000,0)",
+                "2000",
+            ),
+            (
+                "($offset := 2; |$|{'x': x + $offset}|)",
+                "$saved({'x':40})",
+                r#"{"x":42}"#,
+            ),
+            (
+                "($offset := 2; $apply := function($f,$n){$f($n)}; $apply(function($n){$n + $offset},?))",
+                "$saved(40)",
+                "42",
+            ),
+            (
+                "($offset := 2; function($n){$n + $offset} ~> function($n){$n * 2})",
+                "$saved(19)",
+                "42",
+            ),
+        ] {
+            let input = Value::from_json_str(r#"{"kept":true}"#).unwrap();
+            let Value::Object(input_rc) = &input else {
+                unreachable!()
+            };
+            let result = Expression::compile(source)
+                .unwrap()
+                .evaluate_value(&input)
+                .unwrap();
+            assert!(Rc::strong_count(input_rc) > 1, "{source}");
+            let retained = result.clone();
+            drop(result);
+            assert_eq!(
+                Expression::compile(call)
+                    .unwrap()
+                    .evaluate_with_vars("", &[("saved".into(), retained)])
+                    .unwrap()
+                    .to_json_string(),
+                expected,
+                "{source}",
+            );
+            assert_eq!(Rc::strong_count(input_rc), 1, "{source}");
+        }
+    }
+
+    #[test]
+    fn unreachable_callable_cycles_release_inputs_on_success_and_error() {
+        for source in [
+            "($f := ($unused := 0; function(){2}); $f())",
+            "($f := $eval('function(){2}'); $f())",
+            "($t := |$|{'x': 2}|; $t($))",
+            "($add := $sum(?); $add([2]))",
+            "($f := {'fn': [function(){2}]}; $f.fn[0]())",
+            "($f := function($x){$x} ~> $number; $f('2'))",
+        ] {
+            let input = Value::from_json_str(r#"{"x":1}"#).unwrap();
+            let Value::Object(input_rc) = &input else {
+                unreachable!()
+            };
+            for (suffix, success) in [("", true), ("; $error('stop')", false)] {
+                let source = format!("({source}{suffix})");
+                let result = Expression::compile(&source).unwrap().evaluate_value(&input);
+                assert_eq!(result.is_ok(), success, "{source} -> {result:?}");
+                drop(result);
+                assert_eq!(Rc::strong_count(input_rc), 1, "{source}");
+            }
+        }
+    }
+
+    #[test]
+    fn custom_callback_can_retain_a_function_from_an_evaluation_that_errors() {
+        use std::cell::RefCell;
+
+        thread_local! {
+            static SAVED: RefCell<Option<Value>> = const { RefCell::new(None) };
+        }
+        let save: CustomFunc = Arc::new(|args, _| {
+            SAVED.with_borrow_mut(|saved| *saved = args.first().cloned());
+            Ok(Value::Undefined)
+        });
+        let env = new_custom_env(&[("save".into(), save)]);
+        let input = Value::from_json_str(r#"{"x":2}"#).unwrap();
+        let Value::Object(input_rc) = &input else {
+            unreachable!()
+        };
+        let error = Expression::compile(
+            "($f := function($n){$$.x + $n}; $save({'fn':[$f]}); $error('stop'))",
+        )
+        .unwrap()
+        .evaluate_with_env(&input, &env);
+        assert!(error.is_err());
+        let saved = SAVED.with_borrow_mut(Option::take).unwrap();
+        let result = Expression::compile("$saved.fn[0](40)")
+            .unwrap()
+            .evaluate_with_vars("", &[("saved".into(), saved)])
+            .unwrap();
+        assert_eq!(result, Value::Number(42.0));
+        assert_eq!(Rc::strong_count(input_rc), 1);
+    }
+
+    #[test]
+    fn reentrant_evaluation_keeps_cross_run_capture_edges_alive() {
+        let reenter: CustomFunc = Arc::new(|args, _| {
+            Expression::compile("function($n){$older($n)}")?
+                .evaluate_with_vars("", &[("older".into(), args[0].clone())])
+        });
+        let env = new_custom_env(&[("reenter".into(), reenter)]);
+        let input = Value::from_json_str(r#"{"x":2}"#).unwrap();
+        let Value::Object(input_rc) = &input else {
+            unreachable!()
+        };
+        let saved = Expression::compile("($f := function($n){$$.x + $n}; $f := $reenter($f); $f)")
+            .unwrap()
+            .evaluate_with_env(&input, &env)
+            .unwrap();
+        let result = Expression::compile("$saved(40)")
+            .unwrap()
+            .evaluate_with_vars("", &[("saved".into(), saved)])
+            .unwrap();
+        assert_eq!(result, Value::Number(42.0));
+        assert_eq!(Rc::strong_count(input_rc), 1);
+    }
+
+    #[test]
+    fn rebound_functions_use_the_current_evaluations_limits() {
+        let mut env = Environment::new();
+        crate::stdlib::register_all(&mut env);
+        let env = Rc::new(env);
+        let define = |name, source| {
+            let function = Expression::compile(source)
+                .unwrap()
+                .evaluate_with_env(&Value::Undefined, &env)
+                .unwrap();
+            env.bind(name, function);
+        };
+        define("a", "function($n){$n = 0 ? 0 : 1 + $b($n - 1)}");
+        define("b", "function($n){$n = 0 ? 0 : 1 + $a($n - 1)}");
+        let expression = Expression::compile("$a($)").unwrap();
+        assert_eq!(
+            expression
+                .evaluate_with_env(&Value::Number(92.0), &env)
+                .unwrap(),
+            Value::Number(92.0),
+        );
+        let error = expression
+            .evaluate_with_env(&Value::Number(200.0), &env)
+            .unwrap_err();
+        assert_eq!(error.code, "U1001");
+    }
+
+    #[test]
+    fn rebound_functions_ignore_cancellation_from_their_defining_evaluation() {
+        use std::sync::atomic::Ordering;
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let function = Expression::compile("function(){ $map([1,2], function($n){$n}) }")
+            .unwrap()
+            .evaluate_with_cancel("", Arc::clone(&cancelled))
+            .unwrap();
+        cancelled.store(true, Ordering::Relaxed);
+        let result = Expression::compile("$callback()")
+            .unwrap()
+            .evaluate_with_vars("", &[("callback".into(), function)])
+            .unwrap();
+        assert_eq!(result.to_json_string(), "[1,2]");
+    }
+
+    #[test]
+    fn retained_function_in_a_shared_value_graph_preserves_container_aliasing() {
+        let mut shared = Expression::compile("($n := 42; function(){$n})")
+            .unwrap()
+            .evaluate("")
+            .unwrap();
+        for _ in 0..64 {
+            shared = Value::Array(vec![shared.clone(), shared].into());
+        }
+        let value = Expression::compile("$arg")
+            .unwrap()
+            .evaluate_with_vars("", &[("arg".into(), shared)])
+            .unwrap();
+        let mut current = &value;
+        for _ in 0..63 {
+            let [Value::Array(left), Value::Array(right)] = current.as_array().unwrap() else {
+                unreachable!()
+            };
+            assert!(Rc::ptr_eq(left, right));
+            current = &current.as_array().unwrap()[0];
+        }
+        let function = current.as_array().unwrap()[0].clone();
+        drop(value);
+        assert_eq!(
+            Expression::compile("$callback()")
+                .unwrap()
+                .evaluate_with_vars("", &[("callback".into(), function)])
+                .unwrap(),
+            Value::Number(42.0),
         );
     }
 

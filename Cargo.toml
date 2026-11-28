@@ -10,6 +10,13 @@ resolver = "3"
 members = ["crates/jsntrs"]
 exclude = ["crates/jsntrs/fuzz", "bench"]
 
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+undocumented_unsafe_blocks = "warn"
+
 # Cargo only honours [profile.*] in the workspace root manifest; profiles in
 # member manifests are silently ignored.
 [profile.release]

@@ -119,12 +119,8 @@ fn parse_integer_with_picture(s: &str, picture: &str) -> Result<f64, JsonataErro
 
 // ── De-ordinalise ────────────────────────────────────────────────────────────
 
-/// Strip an ordinal ending off the last word: "twenty-first" -> "twenty-one".
-///
-/// Only the *irregular* ordinals are listed, in
-/// [`number_words::ordinal_pairs`]; a word not in it is left alone, which is
-/// what makes "twenty-fifth" work (the "twenty" prefix is untouched and only
-/// "fifth" is rewritten).
+/// Replace the last ordinal word with its cardinal form from [`ordinal_pairs`].
+/// For example, "twenty-first" becomes "twenty-one".
 fn de_ordinalise(s: &str) -> String {
     // Find last separator (space or hyphen)
     let bytes = s.as_bytes();

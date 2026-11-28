@@ -1,10 +1,8 @@
-//! Evaluation environment: lexical scoping chain with shared call counter.
-//!
-//! Port of Go `internal/evaluator/env.go`.
+//! Lexical bindings and the call state of the active evaluation.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -13,100 +11,117 @@ use compact_str::CompactString;
 use crate::error::JsonataError;
 use crate::value::Value;
 
-/// Variable bindings keyed by name. foldhash, like `ObjectMap`: binding
-/// names are short and lookup sits on the evaluator's hot path
-/// (M-FAST-HASHER).
+use super::closure_scopes::{self, Capture, HostScope};
+
 type BindingsMap = HashMap<CompactString, Value, foldhash::fast::RandomState>;
 
 /// Maximum recursive call depth before U1001.
-/// Matches the JSONata reference implementation's default.
 pub const DEFAULT_MAX_CALL_DEPTH: u32 = 100;
 
-/// Suspect-list length below which [`compact_closure_envs`] never runs.
-/// Small evaluations (the overwhelming majority) never pay for a sweep.
-const CLOSURE_ENV_SWEEP_MIN: usize = 64;
-
-/// Shared recursive call depth counter across all child environments.
 #[derive(Debug)]
-pub struct CallCounter {
+pub(crate) struct CallCounter {
     pub depth: Cell<u32>,
     pub eval_depth: Cell<u32>,
     pub max: u32,
-    /// Closure environments created during evaluation. A lambda bound into
-    /// its own defining scope forms an `Rc` cycle (env -> binding ->
-    /// lambda -> closure env) that would leak; the public API boundary
-    /// drains this list and breaks surviving cycles. Shared chain-wide,
-    /// like the counters.
-    ///
-    /// Bounded by [`compact_closure_envs`], which runs when the list
-    /// reaches `closure_envs_sweep_at` and drops entries whose environment
-    /// has already been freed (no cycle formed, nothing left to tear down)
-    /// plus repeat registrations of the same environment. The list
-    /// therefore stays O(environments still alive *and* reachable only
-    /// through a cycle) — one machine word per genuinely retained
-    /// environment — instead of growing once per lambda expression
-    /// evaluated (jsntrs-ecq.4).
-    pub(crate) closure_envs: RefCell<Vec<std::rc::Weak<Environment>>>,
-    /// Suspect-list length that triggers the next sweep. Reset to twice
-    /// the surviving length after each sweep, so the O(n) pass is preceded
-    /// by at least n pushes: amortized O(1) per registration.
-    closure_envs_sweep_at: Cell<usize>,
-}
-
-/// Drop suspects that can no longer matter, and re-arm the sweep.
-///
-/// An entry is kept only if its environment is still alive (a freed one
-/// cannot be in a cycle, and [`Environment::teardown_cycles`] would skip
-/// it anyway) and has not been kept already. Pointer identity is sound
-/// here: a `Weak` pins its allocation, so a live entry's address cannot
-/// have been recycled for a different environment.
-fn compact_closure_envs(suspects: &mut Vec<std::rc::Weak<Environment>>, sweep_at: &Cell<usize>) {
-    suspects.retain(|w| w.strong_count() > 0);
-    suspects.sort_unstable_by_key(std::rc::Weak::as_ptr);
-    suspects.dedup_by_key(|w| std::rc::Weak::as_ptr(w));
-    sweep_at.set(suspects.len().saturating_mul(2).max(CLOSURE_ENV_SWEEP_MIN));
 }
 
 impl Default for CallCounter {
     fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl CallCounter {
-    pub fn new() -> Self {
         Self {
             depth: Cell::new(0),
             eval_depth: Cell::new(0),
             max: DEFAULT_MAX_CALL_DEPTH,
-            closure_envs: RefCell::new(Vec::new()),
-            closure_envs_sweep_at: Cell::new(CLOSURE_ENV_SWEEP_MIN),
         }
     }
 }
 
-/// Evaluation environment holding variable bindings with lexical scoping.
-///
-/// Forms a linked chain via `parent`. All environments in a chain share
-/// the same `CallCounter` (via Rc) and cancellation token (via Arc).
-/// Bindings use `RefCell` for interior mutability, allowing `bind()` through `Rc`.
-///
-/// Non-local lookups are memoized in a per-environment cache so that
-/// repeated references to the same variable (e.g. a builtin like `$sum`
-/// inside a HOF callback) only walk the parent chain once.
+#[derive(Debug)]
+pub(super) struct Scope {
+    pub(super) parent: Option<Rc<Scope>>,
+    bindings: RefCell<BindingsMap>,
+    cache: RefCell<Vec<(CompactString, CachedBinding)>>,
+    generation: Rc<Cell<u64>>,
+    cache_gen: Cell<u64>,
+    capture_created: Cell<bool>,
+}
+
+#[derive(Debug)]
+enum CachedBinding {
+    Value(Value),
+    Scope(Weak<Scope>),
+}
+
+impl CachedBinding {
+    fn new(value: &Value, scope: &Rc<Scope>) -> Self {
+        match value {
+            Value::Array(_) | Value::Object(_) | Value::Sequence(_) | Value::TailCall(_) => {
+                Self::Scope(Rc::downgrade(scope))
+            }
+            Value::Function(function) if function.unrooted().captures_scope() => {
+                Self::Scope(Rc::downgrade(scope))
+            }
+            _ => Self::Value(value.clone()),
+        }
+    }
+
+    fn value(&self, name: &str) -> Option<Value> {
+        match self {
+            Self::Value(value) => Some(value.clone()),
+            Self::Scope(scope) => scope.upgrade()?.bindings.borrow().get(name).cloned(),
+        }
+    }
+}
+
+impl Scope {
+    fn new(parent: Option<Rc<Self>>) -> Rc<Self> {
+        let generation = parent.as_ref().map_or_else(
+            || Rc::new(Cell::new(0)),
+            |scope| Rc::clone(&scope.generation),
+        );
+        let cache_gen = Cell::new(generation.get());
+        Rc::new(Self {
+            parent,
+            bindings: RefCell::new(BindingsMap::default()),
+            cache: RefCell::new(Vec::new()),
+            generation,
+            cache_gen,
+            capture_created: Cell::new(false),
+        })
+    }
+
+    pub(super) fn for_each_value(&self, mut visit: impl FnMut(&Value)) {
+        for value in self.bindings.borrow().values() {
+            visit(value);
+        }
+    }
+
+    pub(super) fn private_lambda_count(&self, capture: &Weak<Capture>) -> Option<usize> {
+        let bindings = self.bindings.try_borrow().ok()?;
+        Some(
+            bindings
+                .values()
+                .filter(|value| {
+                    matches!(value, Value::Function(function) if function.private_lambda_binding(capture))
+                })
+                .count(),
+        )
+    }
+
+    pub(super) fn has_only_untracked_values(&self) -> bool {
+        self.bindings
+            .try_borrow()
+            .is_ok_and(|bindings| bindings.values().all(closure_scopes::is_untracked_leaf))
+    }
+}
+
+/// Evaluation environment with lexical bindings and per-evaluation call state.
 #[derive(Debug)]
 pub struct Environment {
-    parent: Option<Rc<Environment>>,
-    bindings: RefCell<BindingsMap>,
-    /// Lazy cache of non-local lookups. Populated on first parent-chain hit.
-    /// Vec-based for cache-line friendliness at typical sizes (0-5 entries).
-    cache: RefCell<Vec<(CompactString, Value)>>,
-    /// Chain-shared bind counter: every `bind` anywhere in the chain bumps
-    /// it, and `lookup` discards a cache filled at an older generation —
-    /// so an ancestor rebind can never serve a stale cached value.
-    generation: Rc<Cell<u64>>,
-    /// The generation this environment's cache was filled at.
-    cache_gen: Cell<u64>,
+    lexical: Rc<Scope>,
+    // Host-created environments remain roots even when their functions flow
+    // through multiple evaluations. Interpreter scopes are traced from
+    // the functions that survive an evaluation.
+    host_scope: Option<Rc<HostScope>>,
     calls: Rc<CallCounter>,
     cancel: Option<Arc<AtomicBool>>,
 }
@@ -114,197 +129,202 @@ pub struct Environment {
 impl Environment {
     /// Create a root environment with no bindings.
     pub fn new() -> Self {
+        let mut env = Self::stdlib_root();
+        env.host_scope = Some(HostScope::register(&env.lexical));
+        env
+    }
+
+    pub(crate) fn stdlib_root() -> Self {
         Self {
-            parent: None,
-            bindings: RefCell::new(BindingsMap::default()),
-            cache: RefCell::new(Vec::new()),
-            generation: Rc::new(Cell::new(0)),
-            cache_gen: Cell::new(0),
-            calls: Rc::new(CallCounter::new()),
+            lexical: Scope::new(None),
+            host_scope: None,
+            calls: Rc::default(),
             cancel: None,
         }
     }
 
-    /// Pre-size the bindings map for a known number of upcoming binds
-    /// (M-INITIAL-CAPACITY). Used by `stdlib::register_all`, which inserts
-    /// the full builtin registry in one burst.
     pub(crate) fn reserve_bindings(&self, additional: usize) {
-        self.bindings.borrow_mut().reserve(additional);
+        self.lexical.bindings.borrow_mut().reserve(additional);
     }
 
-    /// Child scope for one public evaluation on the thread-cached stdlib
-    /// root.
-    ///
-    /// Unlike [`Environment::new_child`], the call counter is FRESH: call
-    /// depth, `$eval` depth, and the closure-env suspects list drained by
-    /// [`Environment::teardown_cycles`] are per-evaluation state and must
-    /// not accumulate on the shared root. The generation chain is inherited
-    /// (caches snapshot it at creation; the root is set up once and never
-    /// bound into afterwards), and the cancel slot starts empty so each
-    /// evaluation carries its own token.
-    pub(crate) fn new_eval_child(parent: Rc<Environment>) -> Self {
-        let generation = Rc::clone(&parent.generation);
-        let cache_gen = Cell::new(generation.get());
+    /// Create the root scope for a public evaluation.
+    pub(crate) fn new_eval_child(parent: &Environment) -> Self {
         Self {
-            parent: Some(parent),
-            bindings: RefCell::new(BindingsMap::default()),
-            cache: RefCell::new(Vec::new()),
-            generation,
-            cache_gen,
-            calls: Rc::new(CallCounter::new()),
-            cancel: None,
+            lexical: Scope::new(Some(Rc::clone(&parent.lexical))),
+            host_scope: None,
+            calls: Rc::default(),
+            cancel: parent.cancel.clone(),
         }
     }
 
     /// Create a child scope inheriting from parent.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "Preserve the public ownership-taking signature"
+    )]
     pub fn new_child(parent: Rc<Environment>) -> Self {
-        let calls = Rc::clone(&parent.calls);
-        let cancel = parent.cancel.clone();
-        let generation = Rc::clone(&parent.generation);
-        let cache_gen = Cell::new(generation.get());
+        let mut child = Self::subscope(&parent);
+        child.host_scope = Some(HostScope::register(&child.lexical));
+        child
+    }
+
+    /// Create a scope for an interpreter block or other internal construct.
+    pub(crate) fn subscope(&self) -> Self {
+        self.with_scope(Scope::new(Some(Rc::clone(&self.lexical))))
+    }
+
+    pub(super) fn capture(&self) -> Rc<Capture> {
+        let capture = Capture::register(&self.lexical);
+        self.lexical.capture_created.set(true);
+        capture
+    }
+
+    /// Pair a captured lexical frame with the current invocation's limits.
+    pub(super) fn captured_scope(&self, capture: &Capture) -> Option<Rc<Self>> {
+        Some(Rc::new(self.with_scope(capture.upgrade()?)))
+    }
+
+    pub(super) fn call_scope(&self, capture: &Capture) -> Option<Self> {
+        Some(self.with_scope(Scope::new(Some(capture.upgrade()?))))
+    }
+
+    fn with_scope(&self, lexical: Rc<Scope>) -> Self {
         Self {
-            parent: Some(parent),
-            bindings: RefCell::new(BindingsMap::default()),
-            cache: RefCell::new(Vec::new()),
-            generation,
-            cache_gen,
-            calls,
-            cancel,
+            lexical,
+            host_scope: None,
+            calls: Rc::clone(&self.calls),
+            cancel: self.cancel.clone(),
         }
     }
 
     /// Set a variable in this environment.
-    /// Uses interior mutability so this works through `Rc<Environment>`.
     pub fn bind(&self, name: impl Into<CompactString>, value: Value) {
-        self.bindings.borrow_mut().insert(name.into(), value);
-        self.generation.set(self.generation.get().wrapping_add(1));
+        // A host-owned Value is a root. The copy stored inside a scope is
+        // instead reached through that scope, so cycles have no owner root.
+        let (internal, source) = match closure_scopes::unroot(&value) {
+            Some(internal) => (internal, Some(value)),
+            None => (value, None),
+        };
+        let previous = self
+            .lexical
+            .bindings
+            .borrow_mut()
+            .insert(name.into(), internal);
+        self.lexical
+            .generation
+            .set(self.lexical.generation.get().wrapping_add(1));
+        drop(previous);
+        drop(source);
+        if self.host_scope.is_some() {
+            closure_scopes::collect_if_idle();
+        }
     }
 
-    /// Look up a variable, walking the parent chain iteratively.
-    /// Non-local results are cached so repeated lookups of the same name
-    /// from this environment are O(1) after the first hit.
+    /// Look up a variable and return a value that keeps any captures alive.
     pub fn lookup(&self, name: &str) -> Option<Value> {
-        // 1. Check local bindings
-        if let Some(v) = self.bindings.borrow().get(name) {
-            return Some(v.clone());
+        self.lookup_binding(name).map(closure_scopes::root)
+    }
+
+    pub(crate) fn lookup_binding(&self, name: &str) -> Option<Value> {
+        let scope = &self.lexical;
+        if let Some(value) = scope.bindings.borrow().get(name) {
+            return Some(value.clone());
         }
-        // 2. Check cache (only for non-local lookups); a bind anywhere in
-        // the chain since the cache was filled invalidates it wholesale.
-        let generation = self.generation.get();
-        if self.cache_gen.get() == generation {
-            for (k, v) in &*self.cache.borrow() {
-                if k == name {
-                    return Some(v.clone());
+        let generation = scope.generation.get();
+        if scope.cache_gen.get() == generation {
+            for (key, value) in &*scope.cache.borrow() {
+                if key == name {
+                    return value.value(name);
                 }
             }
         } else {
-            self.cache.borrow_mut().clear();
-            self.cache_gen.set(generation);
+            scope.cache.borrow_mut().clear();
+            scope.cache_gen.set(generation);
         }
-        // 3. Walk parent chain iteratively
-        let mut current = self.parent.as_ref();
-        while let Some(env) = current {
-            if let Some(v) = env.bindings.borrow().get(name) {
-                let result = v.clone();
-                self.cache
+        let mut current = scope.parent.as_ref();
+        while let Some(parent) = current {
+            if let Some(value) = parent.bindings.borrow().get(name) {
+                let result = value.clone();
+                scope
+                    .cache
                     .borrow_mut()
-                    .push((CompactString::from(name), result.clone()));
+                    .push((CompactString::from(name), CachedBinding::new(value, parent)));
                 return Some(result);
             }
-            current = env.parent.as_ref();
+            current = parent.parent.as_ref();
         }
         None
     }
 
-    /// Look up a variable and return both the value and the environment that holds it.
-    /// Used by the parent operator (%) to walk the env chain for chained %.% navigation.
-    /// The `self_rc` parameter must be the `Rc` wrapping this environment.
+    /// Return the binding and its lexical frame for parent navigation.
     pub(crate) fn lookup_with_env(
-        self_rc: &Rc<Environment>,
+        env: &Rc<Environment>,
         name: &str,
     ) -> Option<(Value, Rc<Environment>)> {
-        let mut current = self_rc;
+        let mut scope = &env.lexical;
         loop {
-            if let Some(v) = current.bindings.borrow().get(name) {
-                return Some((v.clone(), Rc::clone(current)));
+            if let Some(value) = scope.bindings.borrow().get(name) {
+                let frame = if Rc::ptr_eq(scope, &env.lexical) {
+                    Rc::clone(env)
+                } else {
+                    Rc::new(env.with_scope(Rc::clone(scope)))
+                };
+                return Some((value.clone(), frame));
             }
-            current = current.parent.as_ref()?;
+            scope = scope.parent.as_ref()?;
         }
     }
 
-    /// Check only the direct bindings (no parent chain walk).
     pub(crate) fn lookup_direct(&self, name: &str) -> Option<Value> {
-        self.bindings.borrow().get(name).cloned()
+        self.lexical.bindings.borrow().get(name).cloned()
     }
 
-    /// Get the parent environment.
-    pub(crate) fn parent(&self) -> Option<&Rc<Environment>> {
-        self.parent.as_ref()
+    pub(crate) fn parent(&self) -> Option<Rc<Self>> {
+        self.lexical
+            .parent
+            .as_ref()
+            .map(|parent| Rc::new(self.with_scope(Rc::clone(parent))))
     }
 
-    /// Get a reference to the shared call counter.
-    pub(crate) fn call_counter(&self) -> &Rc<CallCounter> {
+    pub(crate) fn call_counter(&self) -> &CallCounter {
         &self.calls
     }
 
-    /// Increment the $eval nesting counter.
-    ///
-    /// # Errors
-    /// Returns `D3121` if nesting depth exceeds `max_depth`.
     pub(crate) fn incr_eval_depth(&self, max_depth: u32) -> Result<(), JsonataError> {
-        let d = self.calls.eval_depth.get() + 1;
-        if d > max_depth {
+        let depth = self.calls.eval_depth.get() + 1;
+        if depth > max_depth {
             return Err(JsonataError::new(
                 "D3121",
                 "$eval: maximum nesting depth exceeded",
             ));
         }
-        self.calls.eval_depth.set(d);
+        self.calls.eval_depth.set(depth);
         Ok(())
     }
 
-    /// Decrement the $eval nesting counter.
     pub(crate) fn decr_eval_depth(&self) {
-        let d = self.calls.eval_depth.get();
-        if d > 0 {
-            self.calls.eval_depth.set(d - 1);
-        }
+        let depth = self.calls.eval_depth.get();
+        self.calls.eval_depth.set(depth.saturating_sub(1));
     }
 
-    /// Set the cancellation token.
     pub(crate) fn set_cancel(&mut self, cancel: Arc<AtomicBool>) {
         self.cancel = Some(cancel);
     }
 
-    /// Test hook: set the cancellation token on an environment built
-    /// out-of-crate.
-    ///
-    /// [`crate::Expression::evaluate_with_cancel`] is the supported way to
-    /// cancel an evaluation; harnesses that drive [`crate::eval`] directly
-    /// (the conformance suite, which enforces each fixture's `timelimit`
-    /// this way) build their own root environment and need the same wiring.
-    /// Unstable, like every other `internals` item.
+    /// Set the cancellation token for a harness that drives the evaluator directly.
     #[cfg(feature = "internals")]
     #[doc(hidden)]
     pub fn set_cancel_token(&mut self, cancel: Arc<AtomicBool>) {
         self.set_cancel(cancel);
     }
 
-    /// Check if evaluation has been cancelled.
     pub(crate) fn is_cancelled(&self) -> bool {
         self.cancel
             .as_ref()
-            .is_some_and(|c| c.load(Ordering::Relaxed))
+            .is_some_and(|cancel| cancel.load(Ordering::Relaxed))
     }
 
-    /// Poll the cancellation flag from a hot loop, checking every 1024th
-    /// iteration (`i` is the loop index) to keep the per-item cost to a
-    /// branch. Function-free loops (fast HOF paths, auto-map, predicate
-    /// filters) call this so they stay cancellable without going through
-    /// a call boundary.
-    ///
-    /// # Errors
-    /// Returns `D3001` when evaluation has been cancelled.
+    /// Poll cancellation every 1024 iterations of a function-free loop.
     #[inline]
     pub(crate) fn poll_cancelled(&self, i: usize) -> Result<(), JsonataError> {
         if i.is_multiple_of(1024) && self.is_cancelled() {
@@ -313,75 +333,39 @@ impl Environment {
         Ok(())
     }
 
-    /// Record `closure_env` as a potential cycle participant.
-    ///
-    /// Called when a lambda captures its defining environment; see
-    /// `CallCounter::closure_envs`.
-    pub(crate) fn note_closure_env(&self, closure_env: &Rc<Environment>) {
-        let mut suspects = self.calls.closure_envs.borrow_mut();
-        // Repeated lambdas in the same scope register once. The liveness
-        // check is what makes the address comparison sound: a freed
-        // environment's allocation stays reserved while this `Weak` holds
-        // it, so only a live entry can share `closure_env`'s address.
-        if let Some(last) = suspects.last()
-            && last.strong_count() > 0
-            && std::ptr::eq(last.as_ptr(), Rc::as_ptr(closure_env))
-        {
-            return;
-        }
-        suspects.push(Rc::downgrade(closure_env));
-        // Interleaved scopes (a lambda per loop iteration, an inner lambda
-        // per call) defeat the last-entry check, so bound the list.
-        if suspects.len() >= self.calls.closure_envs_sweep_at.get() {
-            compact_closure_envs(&mut suspects, &self.calls.closure_envs_sweep_at);
-        }
-    }
-
-    /// Break `Rc` cycles left behind by lambdas bound into their own
-    /// scope chain. Called at the public API boundary, after evaluation
-    /// has produced its (fully materialized) result: any closure env
-    /// still alive is only reachable through such a cycle — or through a
-    /// `Value::Function` in the result, which the public API cannot call.
-    pub(crate) fn teardown_cycles(&self) {
-        let suspects = std::mem::take(&mut *self.calls.closure_envs.borrow_mut());
-        // `evaluate_with_env` shares one counter across evaluations; the
-        // next one starts from an empty list, so it must also start from
-        // the base sweep threshold.
-        self.calls.closure_envs_sweep_at.set(CLOSURE_ENV_SWEEP_MIN);
-        for weak in suspects {
-            if let Some(env) = weak.upgrade() {
-                env.bindings.borrow_mut().clear();
-                env.cache.borrow_mut().clear();
-            }
-        }
-    }
-
-    /// Iterate over direct bindings (no parent chain walk).
-    /// Calls the provided closure with each (name, value) pair.
     pub(crate) fn for_each_direct<F: FnMut(&str, &Value)>(&self, mut f: F) {
-        for (k, v) in self.bindings.borrow().iter() {
-            f(k, v);
+        for (name, value) in self.lexical.bindings.borrow().iter() {
+            f(name, value);
         }
     }
 
-    /// Clone this environment (shallow copy of bindings, shared parent/calls).
     #[must_use]
     pub(crate) fn shallow_clone(&self) -> Self {
-        Self {
-            parent: self.parent.clone(),
-            bindings: RefCell::new(self.bindings.borrow().clone()),
-            cache: RefCell::new(Vec::new()),
-            generation: Rc::clone(&self.generation),
-            cache_gen: Cell::new(self.generation.get()),
-            calls: Rc::clone(&self.calls),
-            cancel: self.cancel.clone(),
-        }
+        let lexical = Scope::new(self.lexical.parent.clone());
+        lexical
+            .bindings
+            .borrow_mut()
+            .clone_from(&self.lexical.bindings.borrow());
+        self.with_scope(lexical)
     }
 }
 
 impl Default for Environment {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Drop for Environment {
+    fn drop(&mut self) {
+        // An uncaptured scope never needs the registry. A live descendant or
+        // another Environment using these bindings contributes a third owner.
+        if self.host_scope.is_none()
+            && self.lexical.capture_created.get()
+            && Rc::strong_count(&self.lexical) == 2
+        {
+            closure_scopes::release_private_scope(&self.lexical);
+        }
     }
 }
 
@@ -490,8 +474,8 @@ mod tests {
         // First lookup walks the chain (depth 2)
         assert_eq!(child.lookup("builtin"), Some(Value::Number(99.0)));
         // Cache should now have the entry
-        assert_eq!(child.cache.borrow().len(), 1);
-        assert_eq!(child.cache.borrow()[0].0, "builtin");
+        assert_eq!(child.lexical.cache.borrow().len(), 1);
+        assert_eq!(child.lexical.cache.borrow()[0].0, "builtin");
         // Second lookup hits the cache (no chain walk)
         assert_eq!(child.lookup("builtin"), Some(Value::Number(99.0)));
     }
@@ -507,7 +491,7 @@ mod tests {
         // Local binding should be returned, not cached parent value
         assert_eq!(child.lookup("x"), Some(Value::Number(2.0)));
         // Cache should be empty (local hit doesn't populate cache)
-        assert!(child.cache.borrow().is_empty());
+        assert!(child.lexical.cache.borrow().is_empty());
     }
 
     #[test]
@@ -521,97 +505,28 @@ mod tests {
         let (val, env) = Environment::lookup_with_env(&e3, "x").unwrap();
         assert_eq!(val, Value::Number(1.0));
         // Should find it in e1 (root)
-        assert!(Rc::ptr_eq(&env, &e1));
+        assert!(Rc::ptr_eq(&env.lexical, &e1.lexical));
     }
 
-    /// Evaluate `src` in a fresh eval scope and hand the scope back for
-    /// inspection of the closure-suspect list.
-    fn eval_in_fresh_scope(src: &str) -> (Rc<Environment>, Value) {
-        use crate::parser::{Parser, process_ast};
-        let (mut arena, root) = Parser::parse(src).expect("parse failed");
-        let root = process_ast(&mut arena, root).expect("process failed");
-        let env = Rc::new(Environment::new_eval_child(crate::stdlib::cached_root_env()));
-        let result =
-            crate::evaluator::eval(&arena, root, &Value::Undefined, &env).expect("eval failed");
-        (env, result)
-    }
-
-    fn alive_suspects(env: &Rc<Environment>) -> usize {
-        env.calls
-            .closure_envs
-            .borrow()
-            .iter()
-            .filter(|w| w.strong_count() > 0)
-            .count()
-    }
-
-    /// Closures that die as evaluation proceeds must not leave entries
-    /// behind: the list used to gain one per lambda expression evaluated
-    /// (5001 entries here), deduping only against the most recent push
-    /// (jsntrs-ecq.4).
     #[test]
-    fn closure_suspects_stay_bounded_when_closures_die() {
-        let (env, result) = eval_in_fresh_scope(
-            "$sum($map([1..5000], function($x){ $sum($map([$x], function($y){ $y })) }))",
-        );
-        assert_eq!(result, Value::Number(12_502_500.0));
-        // Only the top-level scope that defined the outer lambda survives.
-        assert_eq!(alive_suspects(&env), 1);
-        // Hard bound, deliberately not derived from CLOSURE_ENV_SWEEP_MIN:
-        // the point is that the list does not scale with lambda count.
-        let len = env.calls.closure_envs.borrow().len();
-        assert!(
-            len <= 128,
-            "suspect list grew to {len} for 5001 lambda evaluations"
-        );
-    }
-
-    /// Registrations that interleave between live scopes defeat the
-    /// last-entry check; the sweep must still collapse them to one entry
-    /// per distinct environment.
-    #[test]
-    fn closure_suspects_dedupe_interleaved_scopes() {
+    fn cached_ancestor_binding_does_not_keep_replaced_closure_alive() {
         let root = Rc::new(Environment::new());
-        let a = Rc::new(Environment::new_child(Rc::clone(&root)));
-        let b = Rc::new(Environment::new_child(Rc::clone(&root)));
-        for _ in 0..5000 {
-            root.note_closure_env(&a);
-            root.note_closure_env(&b);
-        }
-        let suspects = root.calls.closure_envs.borrow();
-        assert!(
-            suspects.len() <= 128,
-            "suspect list grew to {} for 2 distinct scopes",
-            suspects.len()
-        );
-        // Both scopes are still registered, so teardown still reaches them.
-        for env in [&a, &b] {
-            assert!(
-                suspects
-                    .iter()
-                    .any(|w| w.upgrade().is_some_and(|e| Rc::ptr_eq(&e, env))),
-                "sweep dropped a live closure scope"
-            );
-        }
-    }
+        let child = Environment::new_child(Rc::clone(&root));
+        let input = Value::from_json_str(r#"{"x":2}"#).unwrap();
+        let Value::Object(input_rc) = &input else {
+            unreachable!()
+        };
+        let weak = Rc::downgrade(input_rc);
+        let function = crate::Expression::compile("function(){$}")
+            .unwrap()
+            .evaluate_value(&input)
+            .unwrap();
+        drop(input);
+        root.bind("function", function);
+        assert!(child.lookup("function").unwrap().is_function());
+        assert!(weak.upgrade().is_some());
 
-    /// The sweep must never drop a scope that is only reachable through an
-    /// `Rc` cycle: every one of them has to be registered when teardown
-    /// runs, or it leaks for the process's lifetime.
-    #[test]
-    fn teardown_frees_every_cyclic_closure_scope() {
-        let (env, result) =
-            eval_in_fresh_scope("$sum([1..200].($f := function($y){ $y + 1 }; $f($)))");
-        assert_eq!(result, Value::Number(20_300.0));
-        // One retained scope per iteration: each block bound a lambda that
-        // closes over the block scope.
-        assert_eq!(alive_suspects(&env), 200);
-        let snapshot = env.calls.closure_envs.borrow().clone();
-        env.teardown_cycles();
-        drop(env);
-        assert!(
-            snapshot.iter().all(|w| w.upgrade().is_none()),
-            "closure scopes survived teardown -- a cycle was left unbroken"
-        );
+        root.bind("function", Value::Undefined);
+        assert!(weak.upgrade().is_none());
     }
 }

@@ -3,9 +3,7 @@
 #
 # Usage: scripts/build-wasm.sh [--allow-unoptimized]
 #
-# The wasm-opt pass is part of the deliverable, not a nicety — README.md
-# advertises pkg/jsntrs_bg.wasm at ~830 KB, which is the post-wasm-opt size —
-# so a missing wasm-opt is an error, checked before the slow cargo build.
+# Check for wasm-opt before starting the release build.
 # --allow-unoptimized builds anyway: the script then warns loudly and exits 3,
 # so a caller (or a human skimming a log) can tell that artifact apart from a
 # fully optimized build, which exits 0.
@@ -41,13 +39,12 @@ fi
 
 echo "Building jsntrs WASM (--target web)..."
 
-# Use regex-lite for smaller binary (579KB vs 1.3MB) and opt-level=3 for
-# runtime speed (30% faster eval vs opt-level="z", 830KB final).
+# Use regex-lite for module size and opt-level=3 for evaluation speed.
 # Build without wasm-opt (Rust 2024 emits bulk-memory ops that wasm-pack's
 # built-in wasm-opt invocation doesn't handle). We run wasm-opt manually after.
 CARGO_PROFILE_RELEASE_OPT_LEVEL=3 \
   wasm-pack build --target web --out-dir ../../pkg crates/jsntrs --no-opt \
-  -- --no-default-features --features regex-lite
+  -- --locked --no-default-features --features regex-lite
 
 artifacts() { ls -lh pkg/jsntrs_bg.wasm pkg/jsntrs.js pkg/jsntrs.d.ts; }
 
