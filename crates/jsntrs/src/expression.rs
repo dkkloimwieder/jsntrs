@@ -147,9 +147,7 @@ impl Expression {
             return Ok(result);
         }
 
-        let json = std::str::from_utf8(json_bytes)
-            .map_err(|e| crate::error::JsonataError::new("D0000", format!("invalid UTF-8: {e}")))?;
-        let input = Self::parse_input(json)?;
+        let input = Self::parse_input_bytes(json_bytes)?;
         self.evaluate_value(&input)
     }
 
@@ -284,7 +282,7 @@ impl Expression {
 
     /// Empty input and the literal `null` document mean *no input*:
     /// evaluation runs against Undefined, not Null (`$exists($)` is false).
-    fn input_is_absent(json_bytes: &[u8]) -> bool {
+    pub(crate) fn input_is_absent(json_bytes: &[u8]) -> bool {
         json_bytes.is_empty() || json_bytes == b"null"
     }
 
@@ -294,6 +292,12 @@ impl Expression {
             return Ok(Value::Undefined);
         }
         Value::from_json_str(json)
+    }
+
+    pub(crate) fn parse_input_bytes(bytes: &[u8]) -> JsonataResult<Value> {
+        let json = std::str::from_utf8(bytes)
+            .map_err(|e| crate::error::JsonataError::new("D0000", format!("invalid UTF-8: {e}")))?;
+        Self::parse_input(json)
     }
 
     /// Returns the fast-path classification for this expression.

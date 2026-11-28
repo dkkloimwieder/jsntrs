@@ -1157,8 +1157,8 @@ fn tape_step_over<'t, 'i>(segment: &str, nodes: Vec<tape::Value<'t, 'i>>) -> Tap
 }
 
 /// Convert a simd-json tape value to a jsntrs Value.
-/// Only called for leaf values at the end of a path — not the full tree.
-fn tape_to_value(val: tape::Value<'_, '_>) -> Value {
+/// Batch evaluation also uses this to share one input tree when a comparison declines.
+pub(crate) fn tape_to_value(val: tape::Value<'_, '_>) -> Value {
     use simd_json::prelude::*;
 
     if let Some(s) = val.as_str() {

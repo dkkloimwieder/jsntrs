@@ -174,6 +174,71 @@ impl StreamEvaluator {
         self.eval_many_inner(input, expr_indices, None)
     }
 
+    /// Evaluate the selected expressions on a JSON document supplied as bytes.
+    ///
+    /// Field paths and scalar comparisons share one JSON tape. A batch that
+    /// includes a general expression shares a parsed [`Value`]. Results and
+    /// metrics follow [`Self::eval_many`]. Empty input and the exact bytes
+    /// `null` denote absent input, as in [`Expression::evaluate_bytes`].
+    /// An empty selection returns immediately, without parsing the document.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use jsntrs::{StreamEvaluator, Value};
+    ///
+    /// let mut stream = StreamEvaluator::new(Vec::new());
+    /// let name = stream.compile("user.name")?;
+    /// let adult = stream.compile("user.age = 21")?;
+    /// let results = stream.eval_many_bytes(br#"{"user":{"name":"Ada","age":21}}"#, &[name, adult])?;
+    /// assert_eq!(results[0].as_ref().and_then(Value::as_str), Some("Ada"));
+    /// assert_eq!(results[1], Some(Value::Bool(true)));
+    /// # Ok::<(), jsntrs::JsonataError>(())
+    /// ```
+    ///
+    /// # Errors
+    /// Invalid input returns `D0000` before any expression runs.
+    /// Evaluation stops at the first expression error.
+    pub fn eval_many_bytes(
+        &self,
+        bytes: &[u8],
+        expr_indices: &[usize],
+    ) -> JsonataResult<Vec<Option<Value>>> {
+        if expr_indices.is_empty() {
+            return Ok(Vec::new());
+        }
+        if Expression::input_is_absent(bytes) {
+            return self.eval_many(&Value::Undefined, expr_indices);
+        }
+
+        let all_tape_paths = expr_indices
+            .iter()
+            .filter_map(|&idx| self.exprs.get(idx)?.as_ref())
+            .all(|expr| expr.fast_path_info().tape_path().is_some());
+        if all_tape_paths {
+            let mut buf = bytes.to_vec();
+            if let Ok(tape) = simd_json::to_tape(&mut buf) {
+                let root = tape.as_value();
+                let mut input = None;
+                return self.eval_slots(expr_indices, |expr| {
+                    if let Some(value) = expr
+                        .fast_path_info()
+                        .tape_path()
+                        .and_then(|path| path.eval(root))
+                    {
+                        return Ok((value, true));
+                    }
+                    // An array-valued comparison needs ordinary evaluation. These
+                    // plans contain no function or variable references.
+                    let value = input.get_or_insert_with(|| crate::fast_path::tape_to_value(root));
+                    expr.evaluate_in_environment(value, None)
+                });
+            }
+        }
+
+        self.eval_many(&Expression::parse_input_bytes(bytes)?, expr_indices)
+    }
+
     /// Evaluate multiple expressions with a cancellation token.
     ///
     /// # Errors
@@ -211,21 +276,26 @@ impl StreamEvaluator {
             None
         };
 
+        self.eval_slots(expr_indices, |expr| {
+            expr.evaluate_in_environment(input, custom_env.as_deref())
+        })
+    }
+
+    fn eval_slots(
+        &self,
+        expr_indices: &[usize],
+        mut evaluate: impl FnMut(&Expression) -> JsonataResult<(Value, bool)>,
+    ) -> JsonataResult<Vec<Option<Value>>> {
         let mut results = Vec::with_capacity(expr_indices.len());
 
         for &idx in expr_indices {
-            if idx >= self.exprs.len() {
-                results.push(None);
-                continue;
-            }
-            let Some(ref expr) = self.exprs[idx] else {
+            let Some(Some(expr)) = self.exprs.get(idx) else {
                 results.push(None);
                 continue;
             };
 
             let start = self.metrics.as_ref().map(|_| Instant::now());
-            let eval_result = expr.evaluate_in_environment(input, custom_env.as_deref());
-            match eval_result {
+            match evaluate(expr) {
                 Ok((val, fast_path)) => {
                     if let (Some(hook), Some(start)) = (&self.metrics, start) {
                         hook.on_eval(idx, fast_path, start.elapsed(), None);
@@ -323,6 +393,95 @@ mod tests {
                 (sum, false, None),
                 (items, true, None),
                 (fail, false, Some(error.code)),
+            ]
+        );
+        events.borrow_mut().clear();
+        let bytes = br#"{"items":[1,2]}"#;
+        let cmp = Expression::compile("items = 1").unwrap();
+        let mut stream = stream;
+        let cmp = stream.add(cmp);
+        stream
+            .eval_many_bytes(bytes, &[items, cmp, usize::MAX, items])
+            .unwrap();
+        assert_eq!(
+            *events.borrow(),
+            [(items, true, None), (cmp, false, None), (items, true, None)]
+        );
+        events.borrow_mut().clear();
+        stream
+            .eval_many_bytes(bytes, &[sum, fail, items])
+            .unwrap_err();
+        assert_eq!(
+            *events.borrow(),
+            [(sum, false, None), (fail, false, Some(error.code))]
+        );
+        events.borrow_mut().clear();
+        stream.eval_many_bytes(b"{", &[items]).unwrap_err();
+        assert!(events.borrow().is_empty());
+    }
+
+    #[test]
+    fn bytes_batch_preserves_projection_comparison_and_slot_semantics() {
+        let mut stream = StreamEvaluator::new(Vec::new());
+        let field = stream.compile("a.b").unwrap();
+        let cmp = stream.compile("a.b = 1").unwrap();
+        let missing = stream.compile("missing").unwrap();
+        let removed = stream.compile("42").unwrap();
+        stream.remove(removed).unwrap();
+        let slots = [cmp, field, missing, usize::MAX, removed, cmp];
+        for doc in [
+            r#"{"a":{"b":2,"\u0062":1}}"#,
+            r#"{"a":[{"b":[1]}]}"#,
+            r#"{"a":{"b":[1]}}"#,
+            r#"{"a":{"b":1e400}}"#,
+            r#"{"a":{"b":[]}}"#,
+            r#"{"a":{"b":null}}"#,
+        ] {
+            let value = Value::from_json_str(doc).unwrap();
+            assert_eq!(
+                stream.eval_many_bytes(doc.as_bytes(), &slots).unwrap(),
+                stream.eval_many(&value, &slots).unwrap(),
+                "{doc}"
+            );
+        }
+        for bytes in [b"{" as &[u8], &[0xff]] {
+            let err = stream.eval_many_bytes(bytes, &slots).unwrap_err();
+            let single = stream.exprs[field]
+                .as_ref()
+                .unwrap()
+                .evaluate_bytes(bytes)
+                .unwrap_err();
+            assert_eq!((err.code, err.message), (single.code, single.message));
+            assert_eq!(stream.eval_many_bytes(bytes, &[]).unwrap(), Vec::new());
+        }
+    }
+
+    #[test]
+    fn bytes_batch_obeys_absent_input_and_isolates_custom_calls() {
+        let mut stream = StreamEvaluator::new(Vec::new()).with_custom_functions(vec![(
+            "sum".into(),
+            Arc::new(|_, _| Ok(Value::Number(17.0))),
+        )]);
+        let defined = stream.compile("$exists($)").unwrap();
+        for (bytes, expected) in [(b"" as &[u8], false), (b"null", false), (b" null ", true)] {
+            assert_eq!(
+                stream.eval_many_bytes(bytes, &[defined]).unwrap(),
+                [Some(Value::Bool(expected))]
+            );
+        }
+        let path = stream.compile("a").unwrap();
+        let sum = stream.compile("$sum(a)").unwrap();
+        let assign = stream.compile("($x := 1)").unwrap();
+        let read = stream.compile("$x").unwrap();
+        let slots = [path, sum, assign, read];
+        let input = br#"{"a":3}"#;
+        assert_eq!(
+            stream.eval_many_bytes(input, &slots).unwrap(),
+            [
+                Some(Value::Number(3.0)),
+                Some(Value::Number(17.0)),
+                Some(Value::Number(1.0)),
+                None,
             ]
         );
     }
